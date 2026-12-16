@@ -1105,7 +1105,7 @@ class MeshtasticChat:
         if entity_id is None:
             return
         from_long, _, from_user_id = self._node_names(sender)
-        device = dr.async_get(self.hass).async_get_device(identifiers={(DOMAIN, str(gateway_id))})
+        device = dr.async_get(self.hass).async_get_device_by_identifier((DOMAIN, str(gateway_id)), self.entry.entry_id)
         log_event: MeshtasticDomainMessageLogEventData = {
             "entity_id": entity_id,
             "device_id": device.id if device else None,
