@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 import voluptuous as vol
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_capture_events
+from pytest_homeassistant.common import MockConfigEntry, async_capture_events
 
 from custom_components.meshtastic import chat_files
 from custom_components.meshtastic.aiomeshtastic.interface import MeshNode
@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
 
     from homeassistant.core import HomeAssistant
-    from pytest_homeassistant_custom_component.typing import ClientSessionGenerator, WebSocketGenerator
+    from pytest_homeassistant.typing import ClientSessionGenerator, WebSocketGenerator
 
     from custom_components.meshtastic.chat import MeshtasticChat
 
