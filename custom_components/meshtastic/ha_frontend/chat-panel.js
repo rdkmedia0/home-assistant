@@ -421,6 +421,207 @@ const prettyEnum = (value) => {
   return text.charAt(0).toUpperCase() + text.slice(1);
 };
 
+const loraRegionOptions = ({ region, lora_choices: { regions } }) => {
+  const current = regions.some(({ value }) => value === region)
+    ? ""
+    : `<option value="${escapeHtml(region ?? "")}" selected>${isSet(region) && region !== "UNSET" ? escapeHtml(region) : "Not set"}</option>`;
+  const options = regions.map(
+    ({ value, label }) => `<option value="${value}" ${value === region ? "selected" : ""}>${escapeHtml(label || value)}</option>`
+  );
+  return current + options.join("");
+};
+
+// `selected` is empty while the node uses a bandwidth and spreading factor of its own instead of a preset
+const loraPresetOptions = ({ region: current, modem_preset: used, lora_choices: { regions, presets } }, region, selected) => {
+  const choice = regions.find(({ value }) => value === region);
+  const allowed = [...(choice ? choice.presets : presets.map(({ value }) => value))];
+  if (region === current && selected === used && !allowed.includes(used)) allowed.unshift(used);
+  const chosen = !selected || allowed.includes(selected) ? selected : choice?.default_preset;
+  const label = (name) => presets.find(({ value }) => value === name)?.label || prettyEnum(name);
+  const custom = selected ? "" : `<option value="" selected>Custom, set in the app</option>`;
+  return custom + allowed.map((name) => `<option value="${escapeHtml(name)}" ${name === chosen ? "selected" : ""}>${escapeHtml(label(name))}</option>`).join("");
+};
+
+// the choices of the Meshtastic apps, in seconds; 0 is the default of the firmware
+const POSITION_INTERVALS = [0, 60, 90, 300, 900, 3600, 7200, 10800, 14400, 18000, 21600, 43200, 64800, 86400, 129600, 172800, 259200];
+const intervalLabel = (secs) => {
+  if (!secs) return "Default";
+  const [size, unit] = secs % 3600 === 0 ? [3600, "hour"] : secs % 60 === 0 ? [60, "minute"] : [1, "second"];
+  return `${secs / size} ${unit}${secs === size ? "" : "s"}`;
+};
+// the mesh carries coordinates with seven decimals
+const coordinate = (degrees) => Number(Number(degrees).toFixed(7));
+
+// the settings of the connected node that administrators can change, by the name of their command; `fields` is the form,
+// `read` returns the changed values and a line about each for the confirmation, or an error
+const GATEWAY_SETTINGS = {
+  names: {
+    label: "Names",
+    icon: "mdi:rename-outline",
+    hint: "The node announces its new name to the mesh.",
+    fields: (node) => `
+      <label>Long name
+        <input name="long_name" value="${escapeHtml(node.long_name || "")}" maxlength="${node.gateway_info.long_name_max_bytes}">
+      </label>
+      <label>Short name
+        <input name="short_name" value="${escapeHtml(node.short_name || "")}" maxlength="${node.gateway_info.short_name_max_bytes}">
+      </label>`,
+    read: (field, node) => {
+      const values = {};
+      const lines = [];
+      for (const [name, label] of [["long_name", "long name"], ["short_name", "short name"]]) {
+        const value = field(name).value.trim();
+        const limit = node.gateway_info[`${name}_max_bytes`];
+        if (value === (node[name] || "")) continue;
+        if (!value) return { error: `Enter a ${label}` };
+        if (utf8Length(value) > limit) return { error: `The ${label} is limited to ${limit} bytes; accents and emoji take more than one` };
+        values[name] = value;
+        lines.push(`${label}: "${node[name] || ""}" → "${value}"`);
+      }
+      return { values, lines };
+    },
+  },
+  role: {
+    label: "Role",
+    icon: "mdi:account-cog-outline",
+    hint: "The node restarts to apply its role.",
+    fields: ({ gateway_info: { role, roles } }) => `
+      <label>Role
+        <select name="role">${isSet(role) && !roles.some(({ value }) => value === role) ? `<option value="${escapeHtml(role)}" selected>${escapeHtml(prettyEnum(role))}</option>` : ""}${roles
+          .map(({ value, role_label: label }) => `<option value="${value}" ${value === role ? "selected" : ""}>${escapeHtml(label || prettyEnum(value))}</option>`)
+          .join("")}</select>
+      </label>
+      ${roles
+        .filter((choice) => choice.role_description)
+        .map(({ value, role_description: text }) => `<p class="hint" data-role="${value}" ${value === role ? "" : "hidden"}>${escapeHtml(text)}</p>`)
+        .join("")}`,
+    read: (field, { gateway_info: { role, roles } }) => {
+      const { value } = field("role");
+      if (value === role) return { lines: [] };
+      const label = (name) => roles.find((choice) => choice.value === name)?.role_label || prettyEnum(name);
+      return {
+        values: { role: value },
+        lines: [`role: ${isSet(role) ? `${label(role)} → ` : ""}${label(value)}`],
+        warning: ["ROUTER", "ROUTER_LATE"].includes(value)
+          ? "This role is for nodes in an exceptionally good position. Elsewhere it makes the mesh worse for everyone, see meshtastic.org/blog/choosing-the-right-device-role."
+          : "",
+      };
+    },
+  },
+  lora: {
+    label: "LoRa",
+    icon: "mdi:radio-tower",
+    hint: "The node may restart to apply a region or modem preset.",
+    fields: ({ gateway_info: g }) => `
+      <label>Region
+        <select name="region">${loraRegionOptions(g)}</select>
+      </label>
+      <label>Modem preset
+        <select name="modem_preset">${loraPresetOptions(g, g.region, g.use_preset ? g.modem_preset : "")}</select>
+      </label>
+      <label>Hop limit
+        <select name="hop_limit">${[0, 1, 2, 3, 4, 5, 6, 7]
+          .map((hops) => `<option value="${hops}" ${hops === g.hop_limit ? "selected" : ""}>${hops}</option>`)
+          .join("")}</select>
+      </label>`,
+    read: (field, { gateway_info: g }) => {
+      const values = {};
+      const lines = [];
+      const text = (name) => field(name).selectedOptions[0]?.textContent;
+      const region = field("region").value;
+      const preset = field("modem_preset").value;
+      const hops = Number(field("hop_limit").value);
+      if (region !== g.region) {
+        values.region = region;
+        lines.push(`region: ${text("region")}`);
+      }
+      if (preset && (preset !== g.modem_preset || !g.use_preset)) {
+        values.modem_preset = preset;
+        lines.push(`modem preset: ${text("modem_preset")}`);
+      }
+      const isRadioChanged = lines.length > 0;
+      if (hops !== g.hop_limit) {
+        values.hop_limit = hops;
+        lines.push(`hop limit: ${g.hop_limit} → ${hops}`);
+      }
+      return {
+        values,
+        lines,
+        warning: isRadioChanged
+          ? "The region must be the one you are in. The node only hears nodes with the same region and modem preset, and a frequency slot set in the app goes back to automatic."
+          : "",
+      };
+    },
+  },
+  position: {
+    label: "Position",
+    icon: "mdi:map-marker-outline",
+    hint: "How precisely the mesh sees the position is set per channel. The node restarts to apply the interval and smart position.",
+    fields: ({ position, gateway_info: g }) => {
+      const current = g.position_broadcast_secs ?? 0;
+      const intervals = POSITION_INTERVALS.includes(current) ? POSITION_INTERVALS : [...POSITION_INTERVALS, current].sort((a, b) => a - b);
+      const input = (name, label, value, attributes) =>
+        `<label class="fixed-only">${label}<input type="number" name="${name}" value="${isSet(value) ? value : ""}" ${attributes}></label>`;
+      return `
+        <label>Broadcast interval
+          <select name="broadcast_secs">${intervals
+            .map((secs) => `<option value="${secs}" ${secs === current ? "selected" : ""}>${intervalLabel(secs)}</option>`)
+            .join("")}</select>
+        </label>
+        <label class="check"><input type="checkbox" name="smart_broadcast" ${g.position_smart_broadcast ? "checked" : ""}> Smart position</label>
+        <label class="check"><input type="checkbox" name="fixed_position" ${g.position_fixed ? "checked" : ""}> Fixed position</label>
+        ${input("latitude", "Latitude", position ? coordinate(position.latitude) : null, 'min="-90" max="90" step="any"')}
+        ${input("longitude", "Longitude", position ? coordinate(position.longitude) : null, 'min="-180" max="180" step="any"')}
+        ${input("altitude", "Altitude (m)", position?.altitude, 'step="1"')}
+        <div class="actions fixed-only">
+          <button type="button" class="chip-button" data-action="home-location"><ha-icon icon="mdi:home-map-marker"></ha-icon>Use the location of Home Assistant</button>
+        </div>`;
+    },
+    read: (field, { position, gateway_info: g }) => {
+      const values = {};
+      const lines = [];
+      const secs = Number(field("broadcast_secs").value);
+      if (secs !== (g.position_broadcast_secs ?? 0)) {
+        values.broadcast_secs = secs;
+        lines.push(`broadcast interval: ${intervalLabel(secs)}`);
+      }
+      const smart = field("smart_broadcast").checked;
+      if (smart !== g.position_smart_broadcast) {
+        values.smart_broadcast = smart;
+        lines.push(`smart position: ${smart ? "on" : "off"}`);
+      }
+      const isRestarting = lines.length > 0;
+      const fixed = field("fixed_position").checked;
+      if (fixed) {
+        const [latitude, longitude] = ["latitude", "longitude"].map((name) => (field(name).value.trim() ? Number(field(name).value) : NaN));
+        if (!(Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180)) {
+          return { error: "Enter a latitude from -90 to 90 and a longitude from -180 to 180" };
+        }
+        const altitude = field("altitude").value.trim() ? Number(field("altitude").value) : null;
+        if (altitude !== null && !Number.isInteger(altitude)) return { error: "Enter the altitude in whole meters" };
+        const isSame =
+          g.position_fixed &&
+          position &&
+          coordinate(latitude) === coordinate(position.latitude) &&
+          coordinate(longitude) === coordinate(position.longitude) &&
+          altitude === (position.altitude ?? null);
+        if (!isSame) {
+          Object.assign(values, { fixed_position: true, latitude, longitude });
+          if (altitude !== null) values.altitude = altitude;
+          lines.push(`fixed position: ${latitude}, ${longitude}${altitude === null ? "" : `, ${altitude} m`}`);
+        }
+      } else if (g.position_fixed) {
+        values.fixed_position = false;
+        lines.push("fixed position: off – the node forgets these coordinates");
+      }
+      const warnings = [];
+      if (values.fixed_position) warnings.push("The node sends its new position to the mesh right away.");
+      if (isRestarting) warnings.push("The node restarts to apply the change.");
+      return { values, lines, warning: warnings.join(" ") };
+    },
+  },
+};
+
 // "HELTEC_V3" -> "Heltec V3", "T_ECHO" -> "T Echo", "RAK4631" stays
 const prettyModel = (value) =>
   /^\d+$/.test(String(value ?? ""))
@@ -712,7 +913,7 @@ class MeshtasticChatPanel extends HTMLElement {
       if (load < this._loadShown) return;
       this._loadShown = load;
       this._loadError = errorText(err);
-      if (keepOnError || this._detailsEl.querySelector("form.channel-form")) {
+      if (keepOnError || this._detailsEl.querySelector("form.edit-form")) {
         for (const gateway of this._gateways) gateway.targets_loaded = false;
         window.clearTimeout(this._retryTimer);
         if (this.isConnected) this._retryTimer = window.setTimeout(() => this._loadGateways(), TARGET_RETRY_MS);
@@ -2383,6 +2584,8 @@ class MeshtasticChatPanel extends HTMLElement {
       else if (dataset.action === "open-map") this._openFullMap(Number(dataset.node));
       else if (dataset.action === "copy") this._copyText(dataset.text);
       else if (dataset.action === "disable-channel") this._disableChannel();
+      else if (dataset.action === "edit-settings") this._editSettings(dataset.settings);
+      else if (dataset.action === "home-location") this._fillHomeLocation(action.closest("form"));
     });
     this._detailsEl.addEventListener("editable-location-clicked", (ev) => this._onMapLocationClicked(ev));
     this._detailsEl.addEventListener("hass-more-info", (ev) => {
@@ -2393,10 +2596,11 @@ class MeshtasticChatPanel extends HTMLElement {
       this._openDetails("node", Number(entityId.slice(MAP_ENTITY_PREFIX.length)));
     });
     this._detailsEl.addEventListener("submit", (ev) => {
-      const form = ev.target.closest("form.channel-form");
+      const form = ev.target.closest("form.edit-form");
       if (!form) return;
       ev.preventDefault();
-      this._saveChannel(form);
+      if (form.matches(".settings-form")) this._saveSettings(form);
+      else this._saveChannel(form);
     });
     this._detailsEl.addEventListener("keydown", (ev) => {
       if ((ev.key === "Enter" || ev.key === " ") && ev.target.closest("[data-action=favorite]")) {
@@ -2406,6 +2610,8 @@ class MeshtasticChatPanel extends HTMLElement {
     });
     this._detailsEl.addEventListener("change", (ev) => {
       if (ev.target.matches("select.telemetry-type")) this._telemetryType = ev.target.value;
+      if (ev.target.matches("select[name=region]")) this._limitPresets(ev.target.form);
+      if (ev.target.matches("select[name=role]")) this._showRoleHint(ev.target.form);
       if (ev.target.matches("select[name=key]")) {
         const custom = this._formField(ev.target.form, "custom_key");
         custom.hidden = ev.target.value !== "custom";
@@ -2988,6 +3194,8 @@ class MeshtasticChatPanel extends HTMLElement {
     // the periodic gateway refresh re-renders the pane; keep what the user typed into a channel form
     const previousForm = el.querySelector("form.channel-form");
     const draft = previousForm ? this._channelFormDraft(previousForm) : null;
+    const previousSettings = el.querySelector("form.settings-form");
+    const settingsDraft = previousSettings ? this._channelFormDraft(previousSettings) : null;
 
     el.hidden = false;
     el.innerHTML = `
@@ -3003,6 +3211,12 @@ class MeshtasticChatPanel extends HTMLElement {
     this._detailsErrorEl = el.querySelector(".error");
     const form = el.querySelector("form.channel-form");
     if (form && draft && draft.index === form.dataset.index) this._restoreChannelFormDraft(form, draft);
+    const settingsForm = el.querySelector("form.settings-form");
+    if (settingsForm && settingsDraft && previousSettings.dataset.settings === settingsForm.dataset.settings) {
+      this._restoreChannelFormDraft(settingsForm, settingsDraft);
+      this._limitPresets(settingsForm, settingsDraft.fields.modem_preset);
+      this._showRoleHint(settingsForm);
+    }
     else if (form && details.draft) {
       // reopened after it was submitted; the slot can have changed since and is already chosen in the form
       const { index, ...fields } = details.draft.fields;
@@ -3030,6 +3244,94 @@ class MeshtasticChatPanel extends HTMLElement {
       <dl class="kv">${items
         .map(([key, value, raw]) => `<dt>${escapeHtml(key)}</dt><dd>${raw ? value : escapeHtml(value)}</dd>`)
         .join("")}</dl>`;
+  }
+
+  _gatewaySettings(node, details) {
+    if (!node.gateway_info || !this._gateway()?.can_edit_settings) return "";
+    const setting = GATEWAY_SETTINGS[details.editing];
+    if (!setting) {
+      const buttons = Object.entries(GATEWAY_SETTINGS).map(
+        ([name, { icon, label }]) =>
+          `<button type="button" class="chip-button" data-action="edit-settings" data-settings="${name}"><ha-icon icon="${icon}"></ha-icon>${label}</button>`
+      );
+      return `<h3>Settings</h3><div class="actions">${buttons.join("")}</div>`;
+    }
+    return `
+      <h3>${setting.label}</h3>
+      <form class="settings-form edit-form" data-settings="${details.editing}">
+        <fieldset ${details.busy ? "disabled" : ""}>
+          ${setting.fields(node)}
+          <div class="actions">
+            <button type="submit" class="chip-button primary"><ha-icon icon="mdi:content-save-outline"></ha-icon>${details.busy ? "Saving…" : "Save changes"}</button>
+            <button type="button" class="chip-button" data-action="edit-settings"><ha-icon icon="mdi:close"></ha-icon>Cancel</button>
+          </div>
+        </fieldset>
+        <p class="hint">${setting.hint}</p>
+      </form>`;
+  }
+
+  _showRoleHint(form) {
+    const role = this._formField(form, "role")?.value;
+    form.querySelectorAll("[data-role]").forEach((hint) => (hint.hidden = hint.dataset.role !== role));
+  }
+
+  // the modem presets the chosen region allows; one it does not allow gives way to the region's default
+  _limitPresets(form, preset = this._formField(form, "modem_preset")?.value) {
+    const info = this._details?.data?.gateway_info;
+    const region = this._formField(form, "region")?.value;
+    if (!info || !isSet(region)) return;
+    this._formField(form, "modem_preset").innerHTML = loraPresetOptions(info, region, preset);
+  }
+
+  _fillHomeLocation(form) {
+    const { latitude, longitude, elevation } = this._hass.config || {};
+    if (!isSet(latitude) || !isSet(longitude)) return;
+    this._formField(form, "latitude").value = coordinate(latitude);
+    this._formField(form, "longitude").value = coordinate(longitude);
+    this._formField(form, "altitude").value = isSet(elevation) ? Math.round(elevation) : "";
+  }
+
+  _editSettings(name) {
+    if (!this._details || this._details.busy) return;
+    this._details.editing = name || null;
+    this._renderDetails();
+    this._detailsEl.querySelector("form.settings-form :is(input, select)")?.focus();
+  }
+
+  async _saveSettings(form) {
+    const details = this._details;
+    const gateway = this._gateway();
+    if (!details || !details.data || !gateway || details.busy) return;
+    const name = form.dataset.settings;
+    const { values, lines, error, warning } = GATEWAY_SETTINGS[name].read((field) => this._formField(form, field), details.data);
+    const problem = this._gatewayNotice(gateway) || error || (lines.length ? "" : "Nothing changed");
+    if (problem) {
+      this._showError(problem);
+      return;
+    }
+    const prompt = `Save these changes to ${gateway.gateway.long_name || gateway.title}?\n\n${lines.map((line) => `• ${line}`).join("\n")}`;
+    // eslint-disable-next-line no-alert
+    if (!window.confirm(warning ? `${prompt}\n\n${warning}` : prompt)) return;
+    details.busy = "settings";
+    this._renderDetails();
+    let failure = null;
+    try {
+      await this._hass.callWS({ type: `meshtastic/chat/gateway/${name}`, entry_id: gateway.entry_id, ...values });
+      details.editing = null;
+    } catch (err) {
+      failure = errorText(err);
+    }
+    // read the node after a failure as well: it can have stored a part of the change
+    try {
+      details.data = await this._hass.callWS({ type: "meshtastic/chat/node", entry_id: gateway.entry_id, node_id: details.id });
+    } catch {
+      // the node may be restarting; the pane keeps what it showed
+    }
+    await this._loadGateways({ keepOnError: true });
+    details.busy = null;
+    if (this._details !== details) return;
+    this._renderDetails();
+    if (failure) this._showError(failure);
   }
 
   _nodeDetailsBody(node, details) {
@@ -3154,7 +3456,7 @@ class MeshtasticChatPanel extends HTMLElement {
       <p class="hint">Requests go over the mesh and can take up to a minute; the reply updates the values above.</p>
       ${["telemetry", "position", "traceroute"].map((key) => this._requestResult(key, details.results[key], node)).join("")}`;
 
-    return gauges + identity + gatewaySection + radio + messages + metrics + position + security + homeAssistant + actions;
+    return gauges + identity + gatewaySection + this._gatewaySettings(node, details) + radio + messages + metrics + position + security + homeAssistant + actions;
   }
 
   // the markers of the details map: the node itself and, for other nodes, the gateway to show the distance
@@ -3309,7 +3611,7 @@ class MeshtasticChatPanel extends HTMLElement {
          <input name="custom_key" placeholder="Key in base64 (16 or 32 bytes)" aria-label="Key in base64" hidden ${busy ? "disabled" : ""}>`;
     return `
       <h3>${creating ? "Settings" : "Edit channel"}</h3>
-      <form class="channel-form" data-index="${creating ? details.id : channel.index}">
+      <form class="channel-form edit-form" data-index="${creating ? details.id : channel.index}">
         ${indexField}
         <label>Name
           <input name="name" maxlength="${gateway.channel_name_max_bytes}" value="${escapeHtml(creating ? "" : channel.settings_name || "")}" placeholder="${

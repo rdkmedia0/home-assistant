@@ -349,6 +349,7 @@ class MeshInterface:
         self._connected_node_queue_status: mesh_pb2.QueueStatus | None = None
         self._connected_node_local_config = localonly_pb2.LocalConfig()
         self._connected_node_module_config = localonly_pb2.LocalModuleConfig()
+        self._lora_region_presets: mesh_pb2.LoRaRegionPresetMap | None = None
 
         self._connected_node_ready = asyncio.Event()
         # The gateway identity this interface may activate: a saved public key and the
@@ -1360,6 +1361,8 @@ class MeshInterface:
             self._process_connected_node_config(packet.config)
         elif packet.HasField("moduleConfig"):
             self._process_connected_node_module_config(packet.moduleConfig)
+        elif packet.HasField("region_presets"):
+            self._lora_region_presets = packet.region_presets
         elif packet.HasField("mqttClientProxyMessage"):
             await self._handle_mqtt_client_proxy_message(packet.mqttClientProxyMessage)
 
@@ -2477,6 +2480,176 @@ class MeshInterface:
         admin_message.set_config.CopyFrom(config)
 
         await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
+
+    async def _request_own(self, message: admin_pb2.AdminMessage) -> admin_pb2.AdminMessage:
+        """Ask the own node for a setting; a connection that ended without an answer has not given one."""
+        answer = await self.send_admin_message_await_response(node=None, message=message)
+        if answer is None:
+            msg = "The connection ended before the node answered"
+            raise MeshInterfaceRequestError(msg)
+        return answer.app_payload
+
+    async def _write_own(self, message: admin_pb2.AdminMessage) -> None:
+        """Send a change to the own node; an acknowledgement alone does not prove that it was stored."""
+        answer = await self.send_admin_message_await_response(node=None, message=message, expect_response=False)
+        if answer is None:
+            msg = "The connection ended before the change was acknowledged"
+            raise MeshInterfaceRequestError(msg)
+
+    async def _request_own_config(self, config_type: admin_pb2.AdminMessage.ConfigType.ValueType) -> config_pb2.Config:
+        """Read a part of the own node's settings and refresh the local copy with it."""
+        # get_config_request holds an enum whose default, DEVICE_CONFIG, still has to be sent
+        config = (await self._request_own(admin_pb2.AdminMessage(get_config_request=config_type))).get_config_response
+        self._process_connected_node_config(config)
+        return config
+
+    def max_long_name_bytes(self) -> int:
+        """Bytes of a long name the own node keeps: 24 since firmware 2.8 (``clampLongName``), 39 before."""
+        return 24 if self._firmware_limits_precision() else 39
+
+    async def write_names(self, *, long_name: str | None = None, short_name: str | None = None) -> None:
+        """
+        Rename the own node; a name left out stays.
+
+        ``AdminModule::handleSetOwner`` also takes over the licensed and unmessagable flags of the message, so the
+        change starts from the user the node has now. It is read back, as the firmware can shorten a name.
+        """
+        request = admin_pb2.AdminMessage(get_owner_request=True)
+        user = mesh_pb2.User()
+        user.CopyFrom((await self._request_own(request)).get_owner_response)
+        if long_name is not None:
+            user.long_name = long_name
+        if short_name is not None:
+            user.short_name = short_name
+        await self._write_own(admin_pb2.AdminMessage(set_owner=user))
+        stored = (await self._request_own(request)).get_owner_response
+        assert self._connected_node_info is not None  # noqa: S101  # the node just answered
+        node_id = self._connected_node_info.my_node_num
+        # the node does not announce the change to its own client, so mirror it in the local node database
+        known = self._node_database.get(node_id, {}).get("user", {})
+        await self._node_database_update(node_id, user={**known, **json_format.MessageToDict(stored)})
+        if (stored.long_name, stored.short_name) != (user.long_name, user.short_name):
+            msg = f'The node did not store the names as requested, it is now "{stored.long_name}" ({stored.short_name})'
+            raise MeshInterfaceRequestError(msg)
+
+    async def write_role(self, role: config_pb2.Config.DeviceConfig.Role.ValueType) -> None:
+        """
+        Change the role of the own node, which restarts it.
+
+        ``AdminModule::handleSetConfig`` replaces the whole device config, so the change starts from the one the node
+        has now. It is read back, as the firmware can store another role than the requested one.
+        """
+        config_type = admin_pb2.AdminMessage.ConfigType.DEVICE_CONFIG
+        config = config_pb2.Config()
+        config.device.CopyFrom((await self._request_own_config(config_type)).device)
+        config.device.role = role
+        await self._write_own(admin_pb2.AdminMessage(set_config=config))
+        stored = (await self._request_own_config(config_type)).device
+        if stored.role != role:
+            name = config_pb2.Config.DeviceConfig.Role.Name(stored.role)
+            msg = f"The node did not store the role as requested, it is now {name}"
+            raise MeshInterfaceRequestError(msg)
+
+    def lora_region_presets(self) -> mesh_pb2.LoRaRegionPresetMap | None:
+        """Return the modem presets each region allows, which the node reports since firmware 2.8."""
+        return self._lora_region_presets
+
+    async def write_lora_settings(
+        self,
+        *,
+        region: config_pb2.Config.LoRaConfig.RegionCode.ValueType | None = None,
+        modem_preset: config_pb2.Config.LoRaConfig.ModemPreset.ValueType | None = None,
+        hop_limit: int | None = None,
+    ) -> bool:
+        """
+        Change LoRa settings of the own node, one left out stays. Return False if the node has to be connected again.
+
+        ``AdminModule::handleSetConfig`` replaces the whole LoRa config, so the change starts from the one the node has
+        now. It is read back, as the firmware corrects or drops what it does not allow. The first region gives a node
+        with firmware 2.8 its key and with it another number (``NodeDB::ensurePkiIdentity``), under which this
+        connection does not know it.
+        """
+        config_type = admin_pb2.AdminMessage.ConfigType.LORA_CONFIG
+        before = (await self._request_own_config(config_type)).lora
+        config = config_pb2.Config()
+        config.lora.CopyFrom(before)
+        if region is not None:
+            config.lora.region = region
+        if modem_preset is not None:
+            config.lora.modem_preset = modem_preset
+            config.lora.use_preset = True
+        if hop_limit is not None:
+            config.lora.hop_limit = hop_limit
+        wanted = (config.lora.region, config.lora.use_preset, config.lora.modem_preset)
+        if wanted != (before.region, before.use_preset, before.modem_preset):
+            # the slots depend on region and bandwidth (RadioInterface::frequencySlotCount), 0 lets the firmware choose
+            config.lora.channel_num = 0
+        await self._write_own(admin_pb2.AdminMessage(set_config=config))
+        is_first_region = before.region == config_pb2.Config.LoRaConfig.RegionCode.UNSET != config.lora.region
+        if is_first_region and self._firmware_limits_precision():
+            return False
+        stored = (await self._request_own_config(config_type)).lora
+        if (stored.region, stored.use_preset, stored.modem_preset, stored.hop_limit) != (
+            *wanted,
+            config.lora.hop_limit,
+        ):
+            names = config_pb2.Config.LoRaConfig
+            msg = (
+                f"The node did not store the settings as requested, it now uses region "
+                f"{names.RegionCode.Name(stored.region)}, modem preset {names.ModemPreset.Name(stored.modem_preset)} "
+                f"and hop limit {stored.hop_limit}"
+            )
+            raise MeshInterfaceRequestError(msg)
+        return True
+
+    async def write_position_settings(
+        self,
+        *,
+        broadcast_secs: int | None = None,
+        smart_broadcast: bool | None = None,
+        fixed_position: mesh_pb2.Position | None = None,
+        remove_fixed_position: bool = False,
+    ) -> None:
+        """
+        Change position settings of the own node; one left out stays.
+
+        A fixed position has admin messages of its own, which also keep or clear the coordinates and need no restart.
+        ``AdminModule::handleSetConfig`` replaces the whole position config and restarts the node, so it is only sent
+        for the other settings, and starts from the config the node has then.
+        """
+        config_type = admin_pb2.AdminMessage.ConfigType.POSITION_CONFIG
+        is_fixed: bool | None = None
+        if fixed_position is not None:
+            await self._write_own(admin_pb2.AdminMessage(set_fixed_position=fixed_position))
+            is_fixed = True
+        elif remove_fixed_position:
+            await self._write_own(admin_pb2.AdminMessage(remove_fixed_position=True))
+            is_fixed = False
+        stored = (await self._request_own_config(config_type)).position
+        if is_fixed is not None:
+            if stored.fixed_position != is_fixed:
+                msg = "The node did not store the fixed position as requested"
+                raise MeshInterfaceRequestError(msg)
+            assert self._connected_node_info is not None  # noqa: S101  # the node just answered
+            # the node does not announce the change to its own client, so mirror it in the local node database
+            position = json_format.MessageToDict(fixed_position) if fixed_position is not None else {}
+            await self._node_database_update(self._connected_node_info.my_node_num, position=position)
+        config = config_pb2.Config()
+        config.position.CopyFrom(stored)
+        if broadcast_secs is not None:
+            config.position.position_broadcast_secs = broadcast_secs
+        if smart_broadcast is not None:
+            config.position.position_broadcast_smart_enabled = smart_broadcast
+        if config.position == stored:
+            return
+        await self._write_own(admin_pb2.AdminMessage(set_config=config))
+        stored = (await self._request_own_config(config_type)).position
+        if (stored.position_broadcast_secs, stored.position_broadcast_smart_enabled) != (
+            config.position.position_broadcast_secs,
+            config.position.position_broadcast_smart_enabled,
+        ):
+            msg = "The node did not store the position settings as requested"
+            raise MeshInterfaceRequestError(msg)
 
     async def _write_remote_channel(
         self, channel: channel_pb2.Channel, node: int, admin_message: admin_pb2.AdminMessage

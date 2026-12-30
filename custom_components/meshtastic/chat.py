@@ -84,7 +84,7 @@ from .const import (
     MeshtasticDomainMessageLogEventData,
 )
 from .entity import GatewayChannelEntity, GatewayDirectMessageEntity
-from .field_metadata import node_role
+from .field_metadata import device_role_attributes, device_roles, node_role
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -261,6 +261,7 @@ def _position_summary(position: Mapping[str, Any], origin: Mapping[str, Any]) ->
 
 NODE_REQUEST_TELEMETRY = "telemetry"
 NODE_REQUEST_POSITION = "position"
+CHAT_SHORT_NAME_MAX_BYTES = 4  # User.short_name, max_size:5 with its terminator
 NODE_REQUEST_TRACEROUTE = "traceroute"
 NODE_REQUESTS = (NODE_REQUEST_TELEMETRY, NODE_REQUEST_POSITION, NODE_REQUEST_TRACEROUTE)
 
@@ -339,6 +340,7 @@ class MeshtasticChat:
         self._pending: set[asyncio.Task] = set()
         # held while a channel is checked and written, so a change cannot pass the check of one still being written
         self.channel_lock = asyncio.Lock()
+        self.settings_lock = asyncio.Lock()
 
     @property
     def requires_admin(self) -> bool:
@@ -708,16 +710,26 @@ class MeshtasticChat:
         local_config = await client.async_get_node_local_config()
         module_config = await client.async_get_node_module_config()
         lora = local_config.get("lora", {})
+        position = local_config.get("position", {})
         mqtt = module_config.get("mqtt", {})
         channels = [c for c in await client.async_get_channels() if c.get("role") != CHAT_CHANNEL_ROLE_DISABLED]
         return {
             "firmware_version": metadata.get("firmwareVersion"),
+            "long_name_max_bytes": client.max_long_name_bytes,
+            "short_name_max_bytes": CHAT_SHORT_NAME_MAX_BYTES,
             "hw_model": metadata.get("hwModel"),
-            "role": metadata.get("role") or local_config.get("device", {}).get("role"),
+            # the metadata is from the connect, the config also has a change made since
+            "role": local_config.get("device", {}).get("role") or metadata.get("role"),
+            "roles": [{"value": role, **device_role_attributes(role)} for role in device_roles()],
             "region": lora.get("region"),
             "modem_preset": lora.get("modemPreset"),
+            "use_preset": lora.get("usePreset", True),
             "hop_limit": lora.get("hopLimit"),
+            "lora_choices": client.lora_choices(),
             "tx_power": lora.get("txPower"),
+            "position_broadcast_secs": position.get("positionBroadcastSecs"),
+            "position_smart_broadcast": bool(position.get("positionBroadcastSmartEnabled", False)),
+            "position_fixed": bool(position.get("fixedPosition", False)),
             "tx_enabled": lora.get("txEnabled", True),
             "mqtt_enabled": bool(mqtt.get("enabled", False)),
             "channels": len(channels),
@@ -795,6 +807,86 @@ class MeshtasticChat:
             msg = f"Unknown node {node_id}"
             raise vol.Invalid(msg)
         await client.async_set_ignored(node_id, ignored=ignored)
+
+    async def async_set_names(
+        self, *, long_name: str | None = None, short_name: str | None = None, user: User | None = None
+    ) -> None:
+        """Rename the connected node, within the limits its firmware keeps."""
+        client = self.entry.runtime_data.client
+        names: dict[str, str] = {}
+        for field, name, limit in (
+            ("long_name", long_name, client.max_long_name_bytes),
+            ("short_name", short_name, CHAT_SHORT_NAME_MAX_BYTES),
+        ):
+            if name is None:
+                continue
+            names[field] = name.strip()
+            if not 0 < len(names[field].encode("utf-8")) <= limit:
+                msg = f"The {field.replace('_', ' ')} must have 1 to {limit} bytes"
+                raise vol.Invalid(msg)
+        if not names:
+            msg = "No name to change"
+            raise vol.Invalid(msg)
+        await client.async_set_names(**names)
+        _LOGGER.info("Node names changed by %s: %s", user.name if user else "unknown", names)
+
+    async def async_set_role(self, role: str, *, user: User | None = None) -> None:
+        """Change the role of the connected node, which restarts it."""
+        if role not in device_roles():
+            msg = f"The role {role} can't be chosen"
+            raise vol.Invalid(msg)
+        await self.entry.runtime_data.client.async_set_role(role)
+        _LOGGER.info("Role of the node changed to %s by %s", role, user.name if user else "unknown")
+
+    async def async_set_lora(
+        self,
+        *,
+        region: str | None = None,
+        modem_preset: str | None = None,
+        hop_limit: int | None = None,
+        user: User | None = None,
+    ) -> None:
+        """Change LoRa settings of the connected node; one left out stays."""
+        client = self.entry.runtime_data.client
+        changes: dict[str, Any] = {"region": region, "modem_preset": modem_preset, "hop_limit": hop_limit}
+        changes = {name: value for name, value in changes.items() if value is not None}
+        if not changes:
+            msg = "No setting to change"
+            raise vol.Invalid(msg)
+        if region is not None or modem_preset is not None:
+            lora = (await client.async_get_node_local_config()).get("lora", {})
+            choices = {choice["value"]: choice for choice in client.lora_choices()["regions"]}
+            chosen = choices.get(region or lora.get("region", ""))
+            if region is not None and chosen is None:
+                msg = f"The region {region} can't be chosen on this node"
+                raise vol.Invalid(msg)
+            preset = modem_preset or lora.get("modemPreset")
+            is_preset_used = modem_preset is not None or lora.get("usePreset", True)
+            if chosen is not None and is_preset_used and preset not in chosen["presets"]:
+                msg = f"The modem preset {preset} can't be used in the region {chosen['value']}"
+                raise vol.Invalid(msg)
+        is_connected = await client.async_set_lora(**changes)
+        _LOGGER.info("LoRa settings changed by %s: %s", user.name if user else "unknown", changes)
+        if not is_connected:
+            self.hass.config_entries.async_schedule_reload(self.entry.entry_id)
+
+    async def async_set_position(self, *, user: User | None = None, **changes: Any) -> None:
+        """Change position settings of the connected node; one left out stays."""
+        changes = {name: value for name, value in changes.items() if value is not None}
+        coordinates = {"latitude", "longitude"} & changes.keys()
+        if changes.get("fixed_position"):
+            if len(coordinates) != 2:  # noqa: PLR2004
+                msg = "A fixed position needs a latitude and a longitude"
+                raise vol.Invalid(msg)
+        elif coordinates or "altitude" in changes:
+            msg = "Coordinates can only be set as a fixed position"
+            raise vol.Invalid(msg)
+        if not changes:
+            msg = "No setting to change"
+            raise vol.Invalid(msg)
+        await self.entry.runtime_data.client.async_set_position(**changes)
+        # the coordinates stay out of the log
+        _LOGGER.info("Position settings changed by %s: %s", user.name if user else "unknown", ", ".join(changes))
 
     def node_activity(self, node_id: int) -> dict[str, Any]:
         """Count the stored messages from a node, in its direct messages and on the channels."""
@@ -1290,6 +1382,10 @@ def _async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_chat_channel)
     websocket_api.async_register_command(hass, websocket_chat_channel_set)
     websocket_api.async_register_command(hass, websocket_chat_map)
+    websocket_api.async_register_command(hass, websocket_chat_gateway_names)
+    websocket_api.async_register_command(hass, websocket_chat_gateway_role)
+    websocket_api.async_register_command(hass, websocket_chat_gateway_lora)
+    websocket_api.async_register_command(hass, websocket_chat_gateway_position)
 
 
 @websocket_api.websocket_command({vol.Required("type"): "meshtastic/chat/gateways"})
@@ -1309,7 +1405,8 @@ async def websocket_chat_gateways(
             targets_loaded = False
         if entry_id not in hass.data[DATA_CHAT]:
             continue
-        user = chat.gateway_node.get("user", {})
+        # the gateway node is the one from the setup of the entry, which a reconnect leaves behind
+        user = chat.entry.runtime_data.client.get_own_node().get("user") or chat.gateway_node.get("user", {})
         result.append(
             {
                 "entry_id": entry_id,
@@ -1326,6 +1423,7 @@ async def websocket_chat_gateways(
                 "prefix": chat.prefix_for(connection.user),
                 "can_clear": connection.user.is_admin,
                 "can_favorite": connection.user.is_admin,
+                "can_edit_settings": connection.user.is_admin,
                 "can_ignore": connection.user.is_admin,
                 "can_manage_channels": chat.can_manage_channels(connection.user),
                 "conversations": chat.summaries(),
@@ -1628,3 +1726,136 @@ async def websocket_chat_map(
         connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
         return
     connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "meshtastic/chat/gateway/names",
+        vol.Required("entry_id"): str,
+        vol.Optional("long_name"): vol.All(str, vol.Length(max=100)),
+        vol.Optional("short_name"): vol.All(str, vol.Length(max=100)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_chat_gateway_names(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    if (chat := _get_chat(hass, connection, msg)) is None:
+        return
+    try:
+        async with chat.settings_lock:
+            await chat.async_set_names(
+                long_name=msg.get("long_name"),
+                short_name=msg.get("short_name"),
+                user=connection.user,
+            )
+    except vol.Invalid as e:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(e))
+        return
+    except _REQUEST_ERRORS as e:
+        connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
+        return
+    connection.send_result(msg["id"])
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "meshtastic/chat/gateway/role",
+        vol.Required("entry_id"): str,
+        vol.Required("role"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_chat_gateway_role(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    if (chat := _get_chat(hass, connection, msg)) is None:
+        return
+    try:
+        async with chat.settings_lock:
+            await chat.async_set_role(
+                msg["role"],
+                user=connection.user,
+            )
+    except vol.Invalid as e:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(e))
+        return
+    except _REQUEST_ERRORS as e:
+        connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
+        return
+    connection.send_result(msg["id"])
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "meshtastic/chat/gateway/lora",
+        vol.Required("entry_id"): str,
+        vol.Optional("region"): str,
+        vol.Optional("modem_preset"): str,
+        # Config.LoRaConfig.hop_limit, bounded by its field metadata
+        vol.Optional("hop_limit"): vol.All(vol.Coerce(int), vol.Range(min=0, max=7)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_chat_gateway_lora(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    if (chat := _get_chat(hass, connection, msg)) is None:
+        return
+    try:
+        async with chat.settings_lock:
+            await chat.async_set_lora(
+                region=msg.get("region"),
+                modem_preset=msg.get("modem_preset"),
+                hop_limit=msg.get("hop_limit"),
+                user=connection.user,
+            )
+    except vol.Invalid as e:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(e))
+        return
+    except _REQUEST_ERRORS as e:
+        connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
+        return
+    connection.send_result(msg["id"])
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "meshtastic/chat/gateway/position",
+        vol.Required("entry_id"): str,
+        vol.Optional("broadcast_secs"): vol.All(vol.Coerce(int), vol.Range(min=0, max=2**32 - 1)),
+        vol.Optional("smart_broadcast"): bool,
+        vol.Optional("fixed_position"): bool,
+        vol.Optional("latitude"): vol.All(vol.Coerce(float), vol.Range(min=-90, max=90)),
+        vol.Optional("longitude"): vol.All(vol.Coerce(float), vol.Range(min=-180, max=180)),
+        vol.Optional("altitude"): vol.All(vol.Coerce(int), vol.Range(min=-(2**31), max=2**31 - 1)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_chat_gateway_position(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    if (chat := _get_chat(hass, connection, msg)) is None:
+        return
+    try:
+        async with chat.settings_lock:
+            await chat.async_set_position(
+                broadcast_secs=msg.get("broadcast_secs"),
+                smart_broadcast=msg.get("smart_broadcast"),
+                fixed_position=msg.get("fixed_position"),
+                latitude=msg.get("latitude"),
+                longitude=msg.get("longitude"),
+                altitude=msg.get("altitude"),
+                user=connection.user,
+            )
+    except vol.Invalid as e:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(e))
+        return
+    except _REQUEST_ERRORS as e:
+        connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
+        return
+    connection.send_result(msg["id"])

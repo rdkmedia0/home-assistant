@@ -767,6 +767,21 @@ Assistant log with the user's name.
   section: Home Assistant entry, firmware, hardware, role, region, modem preset, hop limit, TX power, MQTT, and how
   many channels and nodes it has.
 
+- **Names of your gateway**: administrators can change the long and short name of the connected node in its details,
+  under *Settings*. The limits are those of the node's firmware: 4 bytes for the short name, 24 for the long one (39
+  before firmware 2.8). The node announces its new name to the mesh, as it does after a change in the Meshtastic apps.
+- **Role of your gateway**: administrators can change the role of the connected node in its details, under *Settings*,
+  with the roles and descriptions of the Meshtastic apps. The node restarts to apply it.
+- **LoRa settings of your gateway**: administrators can change the region, modem preset and hop limit of the connected
+  node in its details, under *Settings*. Only what the node's firmware offers can be chosen: since firmware 2.8 the
+  node reports the presets each region allows. A new region or preset puts the frequency slot back to automatic, and
+  the node may restart. After the first region of a new node the gateway is set up again, as firmware 2.8 then gives
+  the node its key and number.
+- **Position settings of your gateway**: administrators can change how often the connected node broadcasts its position,
+  smart position, and a fixed position for a node without GPS in its details, under *Settings*. *Use the location of
+  Home Assistant* fills in the coordinates of your home. The node sends a new fixed position to the mesh right away, as
+  precisely as the position precision of the channel allows. It restarts to apply the interval and smart position.
+
 <p align="center"><img src="docs/mesh-chat/gateway.png" width="800" alt="The gateway's details with the gauges, and received messages with their signal under the text"></p>
 - **Map of the mesh**: the map button in the toolbar replaces the conversation with a full-size map of every node
   that reported a position, drawn with Home Assistant's map engine but the chat's own markers (short name on a
