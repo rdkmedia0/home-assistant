@@ -2512,7 +2512,8 @@ class MeshInterface:
         Rename the own node; a name left out stays.
 
         ``AdminModule::handleSetOwner`` also takes over the licensed and unmessagable flags of the message, so the
-        change starts from the user the node has now. It is read back, as the firmware can shorten a name.
+        change starts from the user the node has now. It is read back, as the firmware can shorten a name. The node
+        restarts a few seconds after a change (``saveChanges``).
         """
         request = admin_pb2.AdminMessage(get_owner_request=True)
         user = mesh_pb2.User()

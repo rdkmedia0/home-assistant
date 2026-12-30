@@ -336,6 +336,7 @@ class MeshtasticChat:
         )
         self._unsubscribe: CALLBACK_TYPE | None = None
         self._unsubscribe_coordinator: CALLBACK_TYPE | None = None
+        self._gateway_user: Mapping[str, Any] = {}
         self._gateway_available = True
         self._pending: set[asyncio.Task] = set()
         # held while a channel is checked and written, so a change cannot pass the check of one still being written
@@ -369,6 +370,12 @@ class MeshtasticChat:
     @property
     def gateway_node(self) -> Mapping[str, Any]:
         return self.entry.runtime_data.gateway_node or {}
+
+    def gateway_user(self) -> Mapping[str, Any]:
+        """Return the names of the connected node, while it restarts the last known ones instead of those from setup."""
+        if user := self.entry.runtime_data.client.get_own_node().get("user"):
+            self._gateway_user = user
+        return self._gateway_user or self.gateway_node.get("user", {})
 
     @property
     def gateway_id(self) -> int | None:
@@ -828,6 +835,7 @@ class MeshtasticChat:
             msg = "No name to change"
             raise vol.Invalid(msg)
         await client.async_set_names(**names)
+        self.gateway_user()  # the node restarts now, remember the new names for that time
         _LOGGER.info("Node names changed by %s: %s", user.name if user else "unknown", names)
 
     async def async_set_role(self, role: str, *, user: User | None = None) -> None:
@@ -1405,8 +1413,7 @@ async def websocket_chat_gateways(
             targets_loaded = False
         if entry_id not in hass.data[DATA_CHAT]:
             continue
-        # the gateway node is the one from the setup of the entry, which a reconnect leaves behind
-        user = chat.entry.runtime_data.client.get_own_node().get("user") or chat.gateway_node.get("user", {})
+        user = chat.gateway_user()
         result.append(
             {
                 "entry_id": entry_id,

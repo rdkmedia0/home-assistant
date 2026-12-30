@@ -127,3 +127,27 @@ async def test_gateways_use_the_current_name(hass: HomeAssistant, hass_ws_client
     assert gateway["can_edit_settings"] is True
     assert gateway["gateway"]["long_name"] == "Roof"
     await async_unload_chat(hass, entry)
+
+
+async def test_gateways_keep_the_new_name_while_the_node_restarts(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    client = FakeClient()
+    own: dict[str, Any] = {"num": GATEWAY, "user": {"longName": "Home", "shortName": "HOME"}}
+    client.get_own_node = lambda: own
+
+    async def rename(**_names: str) -> None:
+        own["user"] = {"longName": "Roof", "shortName": "HOME"}
+
+    client.async_set_names = rename
+    entry = _make_entry(hass, client)
+    await async_setup_chat(hass, entry)
+    ws = await hass_ws_client(hass)
+    await ws.send_json(
+        {"id": 1, "type": "meshtastic/chat/gateway/names", "entry_id": entry.entry_id, "long_name": "Roof"}
+    )
+    assert (await ws.receive_json())["success"]
+    own.clear()
+    await ws.send_json({"id": 2, "type": "meshtastic/chat/gateways"})
+    assert (await ws.receive_json())["result"][0]["gateway"]["long_name"] == "Roof"
+    await async_unload_chat(hass, entry)

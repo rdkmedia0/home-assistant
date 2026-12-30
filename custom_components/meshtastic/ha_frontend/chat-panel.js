@@ -458,7 +458,7 @@ const GATEWAY_SETTINGS = {
   names: {
     label: "Names",
     icon: "mdi:rename-outline",
-    hint: "The node announces its new name to the mesh.",
+    hint: "The node announces its new name to the mesh and restarts.",
     fields: (node) => `
       <label>Long name
         <input name="long_name" value="${escapeHtml(node.long_name || "")}" maxlength="${node.gateway_info.long_name_max_bytes}">
@@ -569,6 +569,7 @@ const GATEWAY_SETTINGS = {
             .join("")}</select>
         </label>
         <label class="check"><input type="checkbox" name="smart_broadcast" ${g.position_smart_broadcast ? "checked" : ""}> Smart position</label>
+        <p class="hint">Also sends the position when the node has moved. Needs a GPS, or a phone that shares its location with the node.</p>
         <label class="check"><input type="checkbox" name="fixed_position" ${g.position_fixed ? "checked" : ""}> Fixed position</label>
         ${input("latitude", "Latitude", position ? coordinate(position.latitude) : null, 'min="-90" max="90" step="any"')}
         ${input("longitude", "Longitude", position ? coordinate(position.longitude) : null, 'min="-180" max="180" step="any"')}
@@ -941,6 +942,7 @@ class MeshtasticChatPanel extends HTMLElement {
     }
     this._render({ keepScroll: shown === `${this._entryId}|${this._conversation}` });
     if (this._mapView) this._refreshFullMap();
+    this._refreshOutdatedDetails();
   }
 
   _subscribe() {
@@ -3325,13 +3327,32 @@ class MeshtasticChatPanel extends HTMLElement {
     try {
       details.data = await this._hass.callWS({ type: "meshtastic/chat/node", entry_id: gateway.entry_id, node_id: details.id });
     } catch {
-      // the node may be restarting; the pane keeps what it showed
+      // the node may be restarting; the pane keeps what it showed until the node is back
+      details.outdated = true;
     }
     await this._loadGateways({ keepOnError: true });
     details.busy = null;
     if (this._details !== details) return;
     this._renderDetails();
     if (failure) this._showError(failure);
+    this._refreshOutdatedDetails();
+  }
+
+  // reads the node again after a change whose result could not be read; a failure waits for the next load
+  async _refreshOutdatedDetails() {
+    const details = this._details;
+    const gateway = this._gateway();
+    if (!details || !details.outdated || details.busy || !gateway || this._gatewayNotice(gateway)) return;
+    try {
+      details.data = await this._hass.callWS({ type: "meshtastic/chat/node", entry_id: details.entryId, node_id: details.id });
+    } catch {
+      return;
+    }
+    details.outdated = false;
+    if (this._details !== details) return;
+    const error = this._detailsErrorEl && !this._detailsErrorEl.hidden ? this._detailsErrorEl.textContent : null;
+    this._renderDetails();
+    if (error) this._showError(error);
   }
 
   _nodeDetailsBody(node, details) {
