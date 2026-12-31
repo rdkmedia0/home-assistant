@@ -2684,6 +2684,57 @@ class MeshInterface:
             raise MeshInterfaceRequestError(msg)
         return True
 
+    async def write_position_settings(
+        self,
+        *,
+        broadcast_secs: int | None = None,
+        smart_broadcast: bool | None = None,
+        fixed_position: mesh_pb2.Position | None = None,
+        remove_fixed_position: bool = False,
+    ) -> None:
+        """
+        Change position settings of the own node; one left out stays.
+
+        A fixed position has admin messages of its own, which also keep or clear the coordinates and need no restart.
+        ``AdminModule::handleSetConfig`` replaces the whole position config and restarts the node, so it is only sent
+        for the other settings, and starts from the config the node has then.
+        """
+        config_type = admin_pb2.AdminMessage.ConfigType.POSITION_CONFIG
+        is_fixed: bool | None = None
+        if fixed_position is not None:
+            await self._write_own(admin_pb2.AdminMessage(set_fixed_position=fixed_position))
+            is_fixed = True
+        elif remove_fixed_position:
+            await self._write_own(admin_pb2.AdminMessage(remove_fixed_position=True))
+            is_fixed = False
+        with self._verifying() if is_fixed is not None else contextlib.nullcontext():
+            stored = (await self._request_own_config(config_type, "position")).position
+        if is_fixed is not None:
+            if stored.fixed_position != is_fixed:
+                msg = "The node did not store the fixed position as requested"
+                raise MeshInterfaceRequestError(msg)
+            assert self._connected_node_info is not None  # noqa: S101  # the node just answered
+            # the node does not announce the change to its own client, so mirror it in the local node database
+            position = json_format.MessageToDict(fixed_position) if fixed_position is not None else {}
+            await self._node_database_update(self._connected_node_info.my_node_num, position=position)
+        config = config_pb2.Config()
+        config.position.CopyFrom(stored)
+        if broadcast_secs is not None:
+            config.position.position_broadcast_secs = broadcast_secs
+        if smart_broadcast is not None:
+            config.position.position_broadcast_smart_enabled = smart_broadcast
+        if config.position == stored:
+            return
+        await self._write_own(admin_pb2.AdminMessage(set_config=config))
+        with self._verifying():
+            stored = (await self._request_own_config(config_type, "position")).position
+        if (stored.position_broadcast_secs, stored.position_broadcast_smart_enabled) != (
+            config.position.position_broadcast_secs,
+            config.position.position_broadcast_smart_enabled,
+        ):
+            msg = "The node did not store the position settings as requested"
+            raise MeshInterfaceRequestError(msg)
+
     async def _write_remote_channel(
         self, channel: channel_pb2.Channel, node: int, admin_message: admin_pb2.AdminMessage
     ) -> channel_pb2.Channel:

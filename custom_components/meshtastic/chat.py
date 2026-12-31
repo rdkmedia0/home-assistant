@@ -773,6 +773,7 @@ class MeshtasticChat:
         local_config = await client.async_get_node_local_config()
         module_config = await client.async_get_node_module_config()
         lora = local_config.get("lora", {})
+        position = local_config.get("position", {})
         mqtt = module_config.get("mqtt", {})
         channels = [c for c in await client.async_get_channels() if c.get("role") != CHAT_CHANNEL_ROLE_DISABLED]
         return {
@@ -789,6 +790,9 @@ class MeshtasticChat:
             "hop_limit": lora.get("hopLimit"),
             "lora_choices": client.lora_choices(),
             "tx_power": lora.get("txPower"),
+            "position_broadcast_secs": position.get("positionBroadcastSecs"),
+            "position_smart_broadcast": bool(position.get("positionBroadcastSmartEnabled", False)),
+            "position_fixed": bool(position.get("fixedPosition", False)),
             "tx_enabled": lora.get("txEnabled", True),
             "mqtt_enabled": bool(mqtt.get("enabled", False)),
             "channels": len(channels),
@@ -929,6 +933,24 @@ class MeshtasticChat:
         _LOGGER.info("LoRa settings changed by %s: %s", user.name if user else "unknown", changes)
         if not is_connected:
             self.hass.config_entries.async_schedule_reload(self.entry.entry_id)
+
+    async def async_set_position(self, *, user: User | None = None, **changes: Any) -> None:
+        """Change position settings of the connected node; one left out stays."""
+        changes = {name: value for name, value in changes.items() if value is not None}
+        coordinates = {"latitude", "longitude"} & changes.keys()
+        if changes.get("fixed_position"):
+            if len(coordinates) != 2:  # noqa: PLR2004
+                msg = "A fixed position needs a latitude and a longitude"
+                raise vol.Invalid(msg)
+        elif coordinates or "altitude" in changes:
+            msg = "Coordinates can only be set as a fixed position"
+            raise vol.Invalid(msg)
+        if not changes:
+            msg = "No setting to change"
+            raise vol.Invalid(msg)
+        await self.entry.runtime_data.client.async_set_position(**changes)
+        # the coordinates stay out of the log
+        _LOGGER.info("Position settings changed by %s: %s", user.name if user else "unknown", ", ".join(changes))
 
     def node_activity(self, node_id: int) -> dict[str, Any]:
         """Count the stored messages from a node, in its direct messages and on the channels."""
@@ -1427,6 +1449,7 @@ def _async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_chat_gateway_names)
     websocket_api.async_register_command(hass, websocket_chat_gateway_role)
     websocket_api.async_register_command(hass, websocket_chat_gateway_lora)
+    websocket_api.async_register_command(hass, websocket_chat_gateway_position)
 
 
 @websocket_api.websocket_command({vol.Required("type"): "meshtastic/chat/gateways"})
@@ -1855,6 +1878,45 @@ async def websocket_chat_gateway_lora(
                 region=msg.get("region"),
                 modem_preset=msg.get("modem_preset"),
                 hop_limit=msg.get("hop_limit"),
+                user=connection.user,
+            )
+    except vol.Invalid as e:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(e))
+        return
+    except _REQUEST_ERRORS as e:
+        connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
+        return
+    connection.send_result(msg["id"])
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "meshtastic/chat/gateway/position",
+        vol.Required("entry_id"): str,
+        vol.Optional("broadcast_secs"): vol.All(vol.Coerce(int), vol.Range(min=0, max=2**32 - 1)),
+        vol.Optional("smart_broadcast"): bool,
+        vol.Optional("fixed_position"): bool,
+        vol.Optional("latitude"): vol.All(vol.Coerce(float), vol.Range(min=-90, max=90)),
+        vol.Optional("longitude"): vol.All(vol.Coerce(float), vol.Range(min=-180, max=180)),
+        vol.Optional("altitude"): vol.All(vol.Coerce(int), vol.Range(min=-(2**31), max=2**31 - 1)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_chat_gateway_position(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    if (chat := _get_chat(hass, connection, msg)) is None:
+        return
+    try:
+        async with chat.settings_change():
+            await chat.async_set_position(
+                broadcast_secs=msg.get("broadcast_secs"),
+                smart_broadcast=msg.get("smart_broadcast"),
+                fixed_position=msg.get("fixed_position"),
+                latitude=msg.get("latitude"),
+                longitude=msg.get("longitude"),
+                altitude=msg.get("altitude"),
                 user=connection.user,
             )
     except vol.Invalid as e:

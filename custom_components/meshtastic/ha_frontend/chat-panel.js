@@ -500,6 +500,15 @@ const loraPresetOptions = ({ region: current, modem_preset: used, lora_choices: 
   const custom = selected ? "" : `<option value="" selected>Custom, set in the app</option>`;
   return custom + allowed.map((name) => `<option value="${escapeHtml(name)}" ${name === chosen ? "selected" : ""}>${escapeHtml(label(name))}</option>`).join("");
 };
+// the choices of the Meshtastic apps, in seconds; 0 is the default of the firmware
+const POSITION_INTERVALS = [0, 60, 90, 300, 900, 3600, 7200, 10800, 14400, 18000, 21600, 43200, 64800, 86400, 129600, 172800, 259200];
+const intervalLabel = (secs) => {
+  if (!secs) return "Default";
+  const [size, unit] = secs % 3600 === 0 ? [3600, "hour"] : secs % 60 === 0 ? [60, "minute"] : [1, "second"];
+  return `${secs / size} ${unit}${secs === size ? "" : "s"}`;
+};
+// the mesh carries coordinates with seven decimals
+const coordinate = (degrees) => Number(Number(degrees).toFixed(7));
 
 // the settings of the connected node that administrators can change, by the name of their command; `fields` is the form,
 // `read` returns the changed values and a line about each for the confirmation, or an error
@@ -547,6 +556,78 @@ const GATEWAY_SETTINGS = {
           ? "The region must be the one you are in. The node only hears nodes with the same region and modem preset, and a frequency slot set in the app goes back to automatic."
           : "",
       };
+    },
+  },
+  position: {
+    label: "Position",
+    icon: "mdi:map-marker-outline",
+    hint: "How precisely the mesh sees the position is set per channel. The node restarts to apply the interval and smart position.",
+    fields: ({ position, gateway_info: g }) => {
+      const current = g.position_broadcast_secs ?? 0;
+      const intervals = POSITION_INTERVALS.includes(current) ? POSITION_INTERVALS : [...POSITION_INTERVALS, current].sort((a, b) => a - b);
+      const input = (name, label, value, attributes) =>
+        `<label class="fixed-only">${label}<input type="number" name="${name}" value="${isSet(value) ? value : ""}" ${attributes}></label>`;
+      return `
+        <label>Broadcast interval
+          <select name="broadcast_secs">${intervals
+            .map((secs) => `<option value="${secs}" ${secs === current ? "selected" : ""}>${intervalLabel(secs)}</option>`)
+            .join("")}</select>
+        </label>
+        <label class="check"><input type="checkbox" name="smart_broadcast" ${g.position_smart_broadcast ? "checked" : ""}> Smart position</label>
+        <p class="hint">Also sends the position when the node has moved. Needs a GPS, or a phone that shares its location with the node.</p>
+        <label class="check"><input type="checkbox" name="fixed_position" ${g.position_fixed ? "checked" : ""}> Fixed position</label>
+        ${input("latitude", "Latitude", position ? coordinate(position.latitude) : null, 'min="-90" max="90" step="any"')}
+        ${input("longitude", "Longitude", position ? coordinate(position.longitude) : null, 'min="-180" max="180" step="any"')}
+        ${input("altitude", "Altitude (m)", position?.altitude, 'step="1"')}
+        <div class="actions fixed-only">
+          <button type="button" class="chip-button" data-action="home-location"><ha-icon icon="mdi:home-map-marker"></ha-icon>Use the location of Home Assistant</button>
+        </div>`;
+    },
+    read: (field, { position, gateway_info: g }) => {
+      const values = {};
+      const lines = [];
+      const secs = Number(field("broadcast_secs").value);
+      if (secs !== (g.position_broadcast_secs ?? 0)) {
+        values.broadcast_secs = secs;
+        lines.push(`broadcast interval: ${intervalLabel(secs)}`);
+      }
+      const smart = field("smart_broadcast").checked;
+      if (smart !== g.position_smart_broadcast) {
+        values.smart_broadcast = smart;
+        lines.push(`smart position: ${smart ? "on" : "off"}`);
+      }
+      const isRestarting = lines.length > 0;
+      const fixed = field("fixed_position").checked;
+      // coordinates left alone stay as they are, also when the node has a fixed position but reports none
+      const isLeftAlone = ["latitude", "longitude", "altitude"].map(field).every((input) => input.value === input.defaultValue);
+      if (fixed && g.position_fixed && isLeftAlone) {
+        // nothing to send
+      } else if (fixed) {
+        const [latitude, longitude] = ["latitude", "longitude"].map((name) => (field(name).value.trim() ? Number(field(name).value) : NaN));
+        if (!(Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180)) {
+          return { error: "Enter a latitude from -90 to 90 and a longitude from -180 to 180" };
+        }
+        const altitude = field("altitude").value.trim() ? Number(field("altitude").value) : null;
+        if (altitude !== null && !Number.isInteger(altitude)) return { error: "Enter the altitude in whole meters" };
+        const isSame =
+          g.position_fixed &&
+          position &&
+          coordinate(latitude) === coordinate(position.latitude) &&
+          coordinate(longitude) === coordinate(position.longitude) &&
+          altitude === (position.altitude ?? null);
+        if (!isSame) {
+          Object.assign(values, { fixed_position: true, latitude, longitude });
+          if (altitude !== null) values.altitude = altitude;
+          lines.push(`fixed position: ${latitude}, ${longitude}${altitude === null ? "" : `, ${altitude} m`}`);
+        }
+      } else if (g.position_fixed) {
+        values.fixed_position = false;
+        lines.push("fixed position: off – the node forgets these coordinates");
+      }
+      const warnings = [];
+      if (values.fixed_position) warnings.push("The node sends its new position to the mesh right away.");
+      if (isRestarting) warnings.push("The node restarts to apply the change.");
+      return { values, lines, warning: warnings.join(" ") };
     },
   },
 };
@@ -2600,6 +2681,7 @@ class MeshtasticChatPanel extends HTMLElement {
       else if (dataset.action === "copy") this._copyText(dataset.text);
       else if (dataset.action === "disable-channel") this._disableChannel();
       else if (dataset.action === "edit-settings") this._editSettings(dataset.settings);
+      else if (dataset.action === "home-location") this._fillHomeLocation(action.closest("form"));
     });
     this._detailsEl.addEventListener("editable-location-clicked", (ev) => this._onMapLocationClicked(ev));
     this._detailsEl.addEventListener("hass-more-info", (ev) => {
@@ -3295,6 +3377,12 @@ class MeshtasticChatPanel extends HTMLElement {
     const region = this._formField(form, "region")?.value;
     if (!info || !isSet(region)) return;
     this._formField(form, "modem_preset").innerHTML = loraPresetOptions(info, region, preset);
+  _fillHomeLocation(form) {
+    const { latitude, longitude, elevation } = this._hass.config || {};
+    if (!isSet(latitude) || !isSet(longitude)) return;
+    this._formField(form, "latitude").value = coordinate(latitude);
+    this._formField(form, "longitude").value = coordinate(longitude);
+    this._formField(form, "altitude").value = isSet(elevation) ? Math.round(elevation) : "";
   }
 
   _editSettings(name) {
