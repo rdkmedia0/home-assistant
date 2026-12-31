@@ -858,7 +858,10 @@ class MeshtasticChatPanel extends HTMLElement {
   // reload after the websocket reconnected; registered only while the element is in the document
   _addReadyListener() {
     if (this._onReady || !this._hass || !this._initialized) return;
-    this._onReady = () => this._reload();
+    this._onReady = () => {
+      this._outdateGatewayDetails(this._entryId); // an update can have been missed
+      this._reload();
+    };
     this._hass.connection.addEventListener("ready", this._onReady);
   }
 
@@ -1885,11 +1888,17 @@ class MeshtasticChatPanel extends HTMLElement {
     if (custom && key) custom.hidden = key.value !== "custom";
   }
 
+  // finds a field or a button again after the form was drawn anew
+  _formSelector({ name, type, dataset }) {
+    if (name) return `[name="${name}"]`;
+    return dataset.action ? `[data-action="${dataset.action}"]` : `[type="${type}"]`;
+  }
+
   _restoreFocus(form, typing) {
-    const element = typing && this._formField(form, typing.name);
+    const element = typing && form.querySelector(typing.selector);
     if (!element) return;
     element.focus({ preventScroll: true });
-    if (isSet(typing.caret[0])) element.setSelectionRange(...typing.caret); // not on a select, a checkbox or a number
+    if (isSet(typing.caret[0])) element.setSelectionRange(...typing.caret); // not on a select, a checkbox, a number or a button
   }
 
   _channelFormValues(form) {
@@ -2208,6 +2217,7 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _showError(message) {
     const target = this._details && this._detailsErrorEl ? this._detailsErrorEl : this._errorEl;
+    for (const element of [this._errorEl, this._detailsErrorEl]) if (element) element.hidden = true; // one message at a time
     target.textContent = message;
     target.hidden = false;
     window.clearTimeout(this._errorTimer);
@@ -3298,7 +3308,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const settingsDraft = previousSettings ? this._settingsFormDraft(previousSettings) : null;
     const scrolled = el.querySelector(".details-body")?.scrollTop;
     const active = this.shadowRoot.activeElement;
-    const typing = previousSettings?.contains(active) && active.name ? { name: active.name, caret: [active.selectionStart, active.selectionEnd] } : null;
+    const typing = previousSettings?.contains(active) ? { selector: this._formSelector(active), caret: [active.selectionStart, active.selectionEnd] } : null;
 
     el.hidden = false;
     el.innerHTML = `
@@ -3433,10 +3443,10 @@ class MeshtasticChatPanel extends HTMLElement {
     if (this._details === details) await this._readDetails(details).catch(() => {}); // stays outdated, read again later
     await this._loadGateways({ keepOnError: true });
     details.busy = null;
-    const shown = this._details;
-    if (shown === details) this._renderDetails();
-    else if (details.failure && shown?.kind === "node" && shown.id === details.id && shown.entryId === details.entryId) {
-      this._showError(details.failure); // the pane was closed and opened again meanwhile
+    if (this._details === details) this._renderDetails();
+    else if (details.failure) {
+      // the pane was closed, opened again or shows something else meanwhile
+      this._showError(`Could not save the settings of ${gateway.gateway.long_name || gateway.title}: ${details.failure}`);
     }
     this._refreshOutdatedDetails();
   }
