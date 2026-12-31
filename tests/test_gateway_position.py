@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from custom_components.meshtastic.aiomeshtastic.connection.errors import ClientApiNotConnectedError
 from custom_components.meshtastic.aiomeshtastic.errors import MeshInterfaceRequestError
 from custom_components.meshtastic.aiomeshtastic.interface import MeshInterface
 from custom_components.meshtastic.aiomeshtastic.protobuf import admin_pb2, config_pb2, mesh_pb2
@@ -29,6 +30,7 @@ class Radio:
 
     def __init__(self, *, stores: bool = True) -> None:
         self.stores = stores
+        self.is_ack_lost = False
         self.writes: list[str] = []
         self.fixed: mesh_pb2.Position | None = None
         self.config = config_pb2.Config()
@@ -50,6 +52,9 @@ class Radio:
         elif self.stores:
             self.config.position.fixed_position = variant == "set_fixed_position"
             self.fixed = message.set_fixed_position if variant == "set_fixed_position" else None
+        if self.is_ack_lost:
+            msg = "No acknowledgement received"
+            raise MeshInterfaceRequestError(msg)
         return SimpleNamespace(app_payload=reply)
 
 
@@ -86,6 +91,25 @@ def _client(radio: Radio) -> tuple[MeshtasticApiClient, MeshInterface]:
     return client, interface
 
 
+@pytest.mark.parametrize("change", [{"broadcast_secs": 3600}, {"remove_fixed_position": True}])
+async def test_a_connection_lost_during_the_readback_is_reported_as_unverified(change: dict[str, Any]) -> None:
+    radio = Radio()
+    _, interface = _client(radio)
+    send = radio.send
+    is_written = False
+
+    async def lose_the_connection(**kwargs: Any) -> Any:
+        nonlocal is_written
+        if is_written:
+            raise ClientApiNotConnectedError
+        is_written = kwargs["message"].WhichOneof("payload_variant") != "get_config_request"
+        return await send(**kwargs)
+
+    interface.send_admin_message_await_response = lose_the_connection
+    with pytest.raises(MeshInterfaceRequestError, match="could not be verified: Not connected"):
+        await interface.write_position_settings(**change)
+
+
 @pytest.mark.parametrize("answer", WRONG_ANSWERS, ids=["metadata", "another-config"])
 async def test_an_unexpected_answer_prevents_the_change(answer: admin_pb2.AdminMessage) -> None:
     radio = Radio()
@@ -118,7 +142,46 @@ async def test_an_unexpected_answer_does_not_verify_the_change(
     assert "could not be verified" in str(raised.value.__cause__)
     assert radio.writes == writes
     assert radio.config.position.gps_update_interval == 120
-    assert interface.nodes()[GATEWAY]["position"] == {"latitudeI": 1, "longitudeI": 2}
+    known = {} if "fixed_position" in change else {"latitudeI": 1, "longitudeI": 2}
+    assert interface.nodes()[GATEWAY]["position"] == known
+
+
+@pytest.mark.parametrize("failure", ["acknowledgement", "readback"])
+@pytest.mark.parametrize("change", [{"fixed_position": True, "latitude": 47}, {"fixed_position": False}])
+async def test_an_unclear_fixed_position_is_read_again(change: dict[str, Any], failure: str) -> None:
+    radio = Radio()
+    radio.config.position.fixed_position = not change["fixed_position"]
+    if failure == "acknowledgement":
+        radio.is_ack_lost = True
+    else:
+        _misanswer(radio, 1, WRONG_ANSWERS[0])
+    client, interface = _client(radio)
+    interface._process_connected_node_config(radio.config)
+    with pytest.raises(MeshtasticApiClientError) as raised:
+        await client.async_set_position(**change)
+    assert ("No acknowledgement" if radio.is_ack_lost else "could not be verified") in str(raised.value.__cause__)
+    # the node does not restart for this change, so it would not report the new state by itself
+    assert interface._connected_node_local_config.position.fixed_position is change["fixed_position"]
+    # which coordinates it has is not known then, neither the old nor the new ones
+    assert interface.nodes()[GATEWAY]["position"] == {}
+
+
+async def test_a_node_that_restarts_meanwhile_does_not_hide_the_failure() -> None:
+    radio = Radio()
+    client, interface = _client(radio)
+    send = radio.send
+
+    async def restart(**kwargs: Any) -> Any:
+        if kwargs["message"].WhichOneof("payload_variant") != "get_config_request":
+            interface._connected_node_info = None  # as _clear_config_snapshot does
+            radio.is_ack_lost = True
+        return await send(**kwargs)
+
+    interface.send_admin_message_await_response = restart
+    with pytest.raises(MeshtasticApiClientError) as raised:
+        await client.async_set_position(fixed_position=True, latitude=47)
+    assert "No acknowledgement" in str(raised.value.__cause__)
+    assert interface._connected_node_local_config.position.fixed_position
 
 
 async def test_interval_keeps_the_rest_of_the_config() -> None:
