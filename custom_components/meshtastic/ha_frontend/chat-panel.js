@@ -581,6 +581,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._onReady = null;
     this._details = null; // { kind: "node" | "channel", id, data, error, loading, busy, results }
     this._creating = new Map(); // entry_id -> the details of the new channel that the gateway is still creating
+    this._failedChannels = new Map(); // entry_id -> the details of a new channel that failed, kept until it is created
     this._telemetryType = TELEMETRY_TYPES[0][0];
     this._mapCard = null;
     this._mapStates = null;
@@ -1377,12 +1378,15 @@ class MeshtasticChatPanel extends HTMLElement {
     const gateway = this._gateway();
     const free = (gateway && gateway.free_channel_indexes) || [];
     const pending = gateway && this._creating.get(gateway.entry_id);
-    if (!gateway || !gateway.can_manage_channels || !(pending || free.length)) return;
+    const failed = gateway && this._failedChannels.get(gateway.entry_id);
+    if (!gateway || !gateway.can_manage_channels || !(pending || failed || free.length)) return;
     const open = this._details;
     const isOpen = open && open.kind === "new-channel" && open.entryId === gateway.entry_id;
     this._hideTooltip();
     const tried = isOpen && isSet(open.triedSlot) ? open : null;
-    this._details = pending || tried || {
+    // the form of another channel must not pass its values on to this one
+    if (!isOpen) this._detailsEl.querySelector("form.channel-form")?.remove();
+    this._details = pending || tried || failed || {
       kind: "new-channel",
       id: isOpen && free.includes(open.id) ? open.id : free[0],
       entryId: gateway.entry_id,
@@ -1689,7 +1693,10 @@ class MeshtasticChatPanel extends HTMLElement {
           .join("\n")}\n\nThe gateway applies them immediately.`;
     // eslint-disable-next-line no-alert
     if (!window.confirm(prompt)) return;
-    if (creating) this._creating.set(gateway.entry_id, details);
+    if (creating) {
+      details.draft = this._channelFormDraft(form);
+      this._creating.set(gateway.entry_id, details);
+    }
     try {
       await this._applyChannel(message, details, creating ? "Creating…" : "Saving…");
     } finally {
@@ -1739,6 +1746,15 @@ class MeshtasticChatPanel extends HTMLElement {
     return `<div class="hint" role="status">It is not known yet whether channel ${details.id} was created. You can try again in this slot: nothing is overwritten if it was.</div>`;
   }
 
+  // whether a creation without an answer worked: the slot now holds a channel with the name that was sent. After a
+  // rejection it is somebody else's channel, whatever its name.
+  _isCreatedAfterAll(details) {
+    if (!details || details.kind !== "new-channel" || !details.draft || !details.isUnconfirmed) return false;
+    const channel = this._triedSlotChannel(this._gateway(), details);
+    // a channel without a name is listed under its number
+    return !!channel && channel.name === (details.draft.fields.name.trim() || `Channel ${channel.index}`);
+  }
+
   async _disableChannel() {
     const details = this._details;
     const gateway = this._gateway();
@@ -1776,7 +1792,6 @@ class MeshtasticChatPanel extends HTMLElement {
       // the slot can hold another channel by now; the gateway only applies the change to the one shown here
       result = await this._hass.callWS({ ...message, expected_url: details.data.settings_url ?? null });
     } catch (err) {
-      details.busy = null;
       if (details.kind === "new-channel") {
         if (err?.code === "invalid_format") {
           details.isUnconfirmed = false;
@@ -1785,10 +1800,16 @@ class MeshtasticChatPanel extends HTMLElement {
           details.isUnconfirmed = true;
         }
       }
+      details.busy = null; // only now, so a retry cannot succeed before this failure is noted
       const isShown = this._details === details;
+      if (details.kind === "new-channel") this._failedChannels.set(details.entryId, details);
       if (isShown) this._renderDetails();
       if (!isShown || !this._triedSlotChannel(this._gateway(), details)) this._showError(errorText(err));
       return;
+    }
+    if (details.kind === "new-channel") {
+      delete details.draft;
+      this._failedChannels.delete(details.entryId);
     }
     await this._loadGateways();
     details.busy = null;
@@ -2371,7 +2392,11 @@ class MeshtasticChatPanel extends HTMLElement {
       else if (dataset.action === "more-info") this._moreInfo(dataset.entity);
       else if (dataset.action === "open-conversation") this._selectConversation(dataset.conversation);
       else if (dataset.action === "open-node") this._openDetails("node", Number(dataset.node));
-      else if (dataset.action === "open-channel") this._openDetails("channel", Number(dataset.index));
+      else if (dataset.action === "open-channel") {
+        // the settings are kept unless the channel in the slot is the one they were sent for
+        if (this._isCreatedAfterAll(this._details)) this._failedChannels.delete(this._details.entryId);
+        this._openDetails("channel", Number(dataset.index));
+      }
       else if (dataset.action === "open-map") this._openFullMap(Number(dataset.node));
       else if (dataset.action === "copy") this._copyText(dataset.text);
       else if (dataset.action === "disable-channel") this._disableChannel();
@@ -2627,7 +2652,8 @@ class MeshtasticChatPanel extends HTMLElement {
     const notice = this._gatewayNotice(gateway);
     const unavailable = notice ? `<p class="empty warning">${notice}</p>` : "";
 
-    const hasSlot = this._creating.has(gateway.entry_id) || (gateway.free_channel_indexes || []).length > 0;
+    const isStarted = this._creating.has(gateway.entry_id) || this._failedChannels.has(gateway.entry_id);
+    const hasSlot = isStarted || (gateway.free_channel_indexes || []).length > 0;
     const canCreate = gateway.can_manage_channels && !notice && hasSlot;
     const own = gateway.gateway || {};
     const gatewayOpen = this._details && this._details.kind === "node" && this._details.id === own.num;
@@ -2994,6 +3020,11 @@ class MeshtasticChatPanel extends HTMLElement {
     this._detailsErrorEl = el.querySelector(".error");
     const form = el.querySelector("form.channel-form");
     if (form && draft && draft.index === form.dataset.index) this._restoreChannelFormDraft(form, draft);
+    else if (form && details.draft) {
+      // reopened after it was submitted; the slot can have changed since and is already chosen in the form
+      const { index, ...fields } = details.draft.fields;
+      this._restoreChannelFormDraft(form, { fields });
+    }
     const slot = form && details.kind === "new-channel" ? this._formField(form, "index") : null;
     if (slot && slot.value) {
       details.id = Number(slot.value);
