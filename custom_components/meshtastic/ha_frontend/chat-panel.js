@@ -3368,12 +3368,16 @@ class MeshtasticChatPanel extends HTMLElement {
   _showRoleHint(form) {
     const role = this._formField(form, "role")?.value;
     form.querySelectorAll("[data-role]").forEach((hint) => (hint.hidden = hint.dataset.role !== role));
+  }
+
   // the modem presets the chosen region allows; one it does not allow gives way to the region's default
   _limitPresets(form, preset = this._formField(form, "modem_preset")?.value) {
     const info = this._details?.data?.gateway_info;
     const region = this._formField(form, "region")?.value;
     if (!info || !isSet(region)) return;
     this._formField(form, "modem_preset").innerHTML = loraPresetOptions(info, region, preset);
+  }
+
   _fillHomeLocation(form) {
     const { latitude, longitude, elevation } = this._hass.config || {};
     if (!isSet(latitude) || !isSet(longitude)) return;

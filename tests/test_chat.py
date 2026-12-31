@@ -256,6 +256,7 @@ class FakeClient:
 
     def get_own_node(self) -> dict[str, Any]:
         return {}
+
     def lora_choices(self) -> dict[str, list[dict[str, Any]]]:
         presets = ["LONG_FAST", "MEDIUM_FAST"]
         return {
