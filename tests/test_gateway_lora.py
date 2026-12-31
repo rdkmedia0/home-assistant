@@ -5,16 +5,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 
+from custom_components.meshtastic.aiomeshtastic.connection.errors import ClientApiNotConnectedError
 from custom_components.meshtastic.aiomeshtastic.errors import MeshInterfaceRequestError
 from custom_components.meshtastic.aiomeshtastic.interface import MeshInterface
 from custom_components.meshtastic.aiomeshtastic.protobuf import admin_pb2, config_pb2, mesh_pb2
-from custom_components.meshtastic.api import MeshtasticApiClient
+from custom_components.meshtastic.api import MeshtasticApiClient, MeshtasticApiClientError
 from custom_components.meshtastic.chat import async_setup_chat, async_unload_chat
 
 from .test_chat import GATEWAY, FakeClient, _make_entry
@@ -33,6 +36,7 @@ class Radio:
 
     def __init__(self, correct: Callable[[LoRa], None] | None = None, **lora: Any) -> None:
         self.correct = correct
+        self.is_ack_lost = False
         self.reads = 0
         self.config = config_pb2.Config()
         self.config.lora.CopyFrom(LoRa(use_preset=True, hop_limit=3, tx_power=20, channel_num=7, **lora))
@@ -45,6 +49,9 @@ class Radio:
             self.config.CopyFrom(message.set_config)
             if self.correct is not None:
                 self.correct(self.config.lora)
+            if self.is_ack_lost:
+                msg = "No acknowledgement received"
+                raise MeshInterfaceRequestError(msg)
         else:
             assert message.get_config_request == admin_pb2.AdminMessage.ConfigType.LORA_CONFIG
             self.reads += 1
@@ -83,6 +90,24 @@ def _interface(radio: Radio, firmware: str = "2.7.26.54e0d8d") -> MeshInterface:
     return interface
 
 
+async def test_a_connection_lost_during_the_readback_is_reported_as_unverified() -> None:
+    radio = Radio(region=LoRa.US)
+    interface = _interface(radio)
+    send = radio.send
+    is_written = False
+
+    async def lose_the_connection(**kwargs: Any) -> Any:
+        nonlocal is_written
+        if is_written:
+            raise ClientApiNotConnectedError
+        is_written = kwargs["message"].WhichOneof("payload_variant").startswith("set_")
+        return await send(**kwargs)
+
+    interface.send_admin_message_await_response = lose_the_connection
+    with pytest.raises(MeshInterfaceRequestError, match="could not be verified: Not connected"):
+        await interface.write_lora_settings(hop_limit=5)
+
+
 @pytest.mark.parametrize("answer", WRONG_ANSWERS, ids=["metadata", "another-config"])
 async def test_an_unexpected_answer_prevents_the_change(answer: admin_pb2.AdminMessage) -> None:
     radio = Radio(region=LoRa.US, tx_enabled=True)
@@ -109,10 +134,22 @@ async def test_an_unexpected_answer_does_not_verify_the_change(answer: admin_pb2
     assert not interface._connected_node_local_config.HasField("device")
 
 
+async def test_a_lost_acknowledgement_does_not_leave_old_settings_behind() -> None:
+    radio = Radio(region=LoRa.US)
+    radio.is_ack_lost = True
+    interface = _interface(radio)
+    with pytest.raises(MeshInterfaceRequestError, match="No acknowledgement"):
+        await interface.write_lora_settings(hop_limit=0)
+    # texts without a hop limit of their own go by these settings, and the node does not restart for this change
+    assert interface._connected_node_local_config.lora == radio.config.lora
+    assert radio.config.lora.hop_limit == 0
+    assert not interface.may_be_renumbered
+
+
 async def test_hop_limit_keeps_the_rest_of_the_config() -> None:
     radio = Radio(region=LoRa.EU_868)
     interface = _interface(radio)
-    assert await interface.write_lora_settings(hop_limit=5)
+    await interface.write_lora_settings(hop_limit=5)
     lora = radio.config.lora
     assert (lora.hop_limit, lora.region, lora.tx_power, lora.channel_num) == (5, LoRa.EU_868, 20, 7)
     assert interface._connected_node_local_config.lora.hop_limit == 5
@@ -121,7 +158,7 @@ async def test_hop_limit_keeps_the_rest_of_the_config() -> None:
 async def test_a_new_preset_replaces_custom_values_and_the_slot() -> None:
     radio = Radio(region=LoRa.EU_868)
     radio.config.lora.use_preset = False
-    assert await _interface(radio).write_lora_settings(modem_preset=LoRa.MEDIUM_FAST)
+    await _interface(radio).write_lora_settings(modem_preset=LoRa.MEDIUM_FAST)
     lora = radio.config.lora
     assert (lora.modem_preset, lora.use_preset, lora.channel_num) == (LoRa.MEDIUM_FAST, True, 0)
 
@@ -136,12 +173,19 @@ async def test_settings_the_node_corrects_are_reported() -> None:
 
 
 @pytest.mark.parametrize(
-    ("firmware", "is_connected", "reads"), [("2.7.26.54e0d8d", True, 2), ("2.8.4.518d1da", False, 1)]
+    ("firmware", "is_renumbered", "reads"), [("2.7.26.54e0d8d", False, 2), ("2.8.4.518d1da", True, 1)]
 )
-async def test_first_region_can_renumber_the_node(firmware: str, *, is_connected: bool, reads: int) -> None:
+@pytest.mark.parametrize("is_ack_lost", [False, True])
+async def test_first_region_can_renumber_the_node(
+    firmware: str, *, is_renumbered: bool, reads: int, is_ack_lost: bool
+) -> None:
     radio = Radio()
-    assert await _interface(radio, firmware).write_lora_settings(region=LoRa.US) is is_connected
+    radio.is_ack_lost = is_ack_lost
+    interface = _interface(radio, firmware)
+    with pytest.raises(MeshInterfaceRequestError) if is_ack_lost else contextlib.nullcontext():
+        await interface.write_lora_settings(region=LoRa.US)
     assert radio.config.lora.region == LoRa.US
+    assert interface.may_be_renumbered is is_renumbered
     assert radio.reads == reads
 
 
@@ -206,10 +250,11 @@ async def test_websocket_lora(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = FakeClient()
-    client.async_set_lora = AsyncMock(return_value=True)
+    client.async_set_lora = AsyncMock()
     reload = MagicMock()
     monkeypatch.setattr(hass.config_entries, "async_schedule_reload", reload)
     entry = _make_entry(hass, client, require_admin=False)
+    entry.mock_state(hass, ConfigEntryState.LOADED)
     await async_setup_chat(hass, entry)
     ws = await hass_ws_client(hass)
     command = {"type": "meshtastic/chat/gateway/lora", "entry_id": entry.entry_id}
@@ -232,16 +277,72 @@ async def test_websocket_lora(
         assert (await ws.receive_json())["error"]["code"] == "invalid_format", change
     client.async_set_lora.assert_awaited_once()
 
-    client.async_set_lora.return_value = False
-    await ws.send_json({"id": 10, **command, "region": "EU_N_868", "modem_preset": "NARROW_FAST"})
-    assert (await ws.receive_json())["success"]
-    reload.assert_called_once_with(entry.entry_id)
+    client.may_be_renumbered = True
+    first_region = {**command, "region": "EU_N_868", "modem_preset": "NARROW_FAST"}
+    # the node can have made the change although it is reported as failed, also when it is given up
+    failures = (MeshtasticApiClientError("No acknowledgement"), TimeoutError("No answer"))
+    for number, failure in enumerate(failures, start=11):
+        client.async_set_lora.side_effect = failure
+        await ws.send_json({"id": number, **first_region})
+        assert str(failure) in (await ws.receive_json())["error"]["message"]
+    assert reload.call_args_list == [call(entry.entry_id)] * 2
+    entry.mock_state(hass, ConfigEntryState.UNLOAD_IN_PROGRESS)
+    await ws.send_json({"id": 13, **first_region})
+    assert not (await ws.receive_json())["success"]
+    assert reload.call_count == 2
 
     reader = await hass_ws_client(hass, hass_read_only_access_token)
     await reader.send_json({"id": 1, **command, "hop_limit": 3})
     assert (await reader.receive_json())["error"]["code"] == "unauthorized"
     await reader.send_json({"id": 2, "type": "meshtastic/chat/gateways"})
     assert (await reader.receive_json())["result"][0]["can_edit_settings"] is False
+    await async_unload_chat(hass, entry)
+
+
+@pytest.mark.parametrize(
+    ("stored", "error"),
+    [
+        ({"region": "EU_N_868", "modemPreset": "NARROW_FAST"}, None),
+        ({"modemPreset": "NARROW_FAST"}, "did not store the settings as requested, it now uses region UNSET"),
+        (None, "did not come back in time to verify it"),
+    ],
+    ids=["stored", "dropped", "stays-away"],
+)
+async def test_first_region_is_verified_after_the_reload(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    monkeypatch: pytest.MonkeyPatch,
+    stored: dict[str, Any] | None,
+    error: str | None,
+) -> None:
+    client = FakeClient()
+    client.async_set_lora = AsyncMock()
+    client.may_be_renumbered = True
+    entry = _make_entry(hass, client)
+    entry.mock_state(hass, ConfigEntryState.LOADED)
+    await async_setup_chat(hass, entry)
+
+    async def set_up_again() -> None:
+        await asyncio.sleep(0)
+        entry.mock_state(hass, ConfigEntryState.LOADED)
+
+    def reload(_entry_id: str) -> None:
+        entry.mock_state(hass, ConfigEntryState.SETUP_IN_PROGRESS)
+        if stored is not None:
+            entry.runtime_data.client = FakeClient()
+            entry.runtime_data.client.async_get_node_local_config = AsyncMock(return_value={"lora": stored})
+            hass.async_create_task(set_up_again(), eager_start=False)
+
+    monkeypatch.setattr(hass.config_entries, "async_schedule_reload", reload)
+    if stored is None:
+        monkeypatch.setattr("custom_components.meshtastic.chat.CHAT_SETTINGS_TIMEOUT", 0.05)
+    ws = await hass_ws_client(hass)
+    command = {"type": "meshtastic/chat/gateway/lora", "entry_id": entry.entry_id}
+    await ws.send_json({"id": 1, **command, "region": "EU_N_868", "modem_preset": "NARROW_FAST"})
+    answer = await asyncio.wait_for(ws.receive_json(), 5)
+    assert answer["success"] is (error is None)
+    if error is not None:
+        assert error in answer["error"]["message"]
     await async_unload_chat(hass, entry)
 
 
