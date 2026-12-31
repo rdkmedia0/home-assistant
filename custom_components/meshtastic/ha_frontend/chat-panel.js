@@ -422,6 +422,36 @@ const prettyEnum = (value) => {
   return text.charAt(0).toUpperCase() + text.slice(1);
 };
 
+const loraRegionOptions = ({ region, lora_choices: { regions } }) => {
+  const current = regions.some(({ value }) => value === region)
+    ? ""
+    : `<option value="${escapeHtml(region ?? "")}" selected>${isSet(region) && region !== "UNSET" ? escapeHtml(region) : "Not set"}</option>`;
+  const options = regions.map(
+    ({ value, label }) => `<option value="${value}" ${value === region ? "selected" : ""}>${escapeHtml(label || value)}</option>`
+  );
+  return current + options.join("");
+};
+
+// `selected` is empty while the node uses a bandwidth and spreading factor of its own instead of a preset
+const loraPresetOptions = ({ region: current, modem_preset: used, lora_choices: { regions, presets } }, region, selected) => {
+  const choice = regions.find(({ value }) => value === region);
+  const allowed = [...(choice ? choice.presets : presets.map(({ value }) => value))];
+  if (region === current && selected === used && !allowed.includes(used)) allowed.unshift(used);
+  const chosen = !selected || allowed.includes(selected) ? selected : choice?.default_preset;
+  const label = (name) => presets.find(({ value }) => value === name)?.label || prettyEnum(name);
+  const custom = selected ? "" : `<option value="" selected>Custom, set in the app</option>`;
+  return custom + allowed.map((name) => `<option value="${escapeHtml(name)}" ${name === chosen ? "selected" : ""}>${escapeHtml(label(name))}</option>`).join("");
+};
+// the choices of the Meshtastic apps, in seconds; 0 is the default of the firmware
+const POSITION_INTERVALS = [0, 60, 90, 300, 900, 3600, 7200, 10800, 14400, 18000, 21600, 43200, 64800, 86400, 129600, 172800, 259200];
+const intervalLabel = (secs) => {
+  if (!secs) return "Default";
+  const [size, unit] = secs % 3600 === 0 ? [3600, "hour"] : secs % 60 === 0 ? [60, "minute"] : [1, "second"];
+  return `${secs / size} ${unit}${secs === size ? "" : "s"}`;
+};
+// the mesh carries coordinates with seven decimals
+const coordinate = (degrees) => Number(Number(degrees).toFixed(7));
+
 // the settings of the connected node that administrators can change, by the name of their command; `fields` is the form,
 // `read` returns the changed values and a line about each for the confirmation, or an error
 const GATEWAY_SETTINGS = {
@@ -480,39 +510,6 @@ const GATEWAY_SETTINGS = {
       };
     },
   },
-const loraRegionOptions = ({ region, lora_choices: { regions } }) => {
-  const current = regions.some(({ value }) => value === region)
-    ? ""
-    : `<option value="${escapeHtml(region ?? "")}" selected>${isSet(region) && region !== "UNSET" ? escapeHtml(region) : "Not set"}</option>`;
-  const options = regions.map(
-    ({ value, label }) => `<option value="${value}" ${value === region ? "selected" : ""}>${escapeHtml(label || value)}</option>`
-  );
-  return current + options.join("");
-};
-
-// `selected` is empty while the node uses a bandwidth and spreading factor of its own instead of a preset
-const loraPresetOptions = ({ region: current, modem_preset: used, lora_choices: { regions, presets } }, region, selected) => {
-  const choice = regions.find(({ value }) => value === region);
-  const allowed = [...(choice ? choice.presets : presets.map(({ value }) => value))];
-  if (region === current && selected === used && !allowed.includes(used)) allowed.unshift(used);
-  const chosen = !selected || allowed.includes(selected) ? selected : choice?.default_preset;
-  const label = (name) => presets.find(({ value }) => value === name)?.label || prettyEnum(name);
-  const custom = selected ? "" : `<option value="" selected>Custom, set in the app</option>`;
-  return custom + allowed.map((name) => `<option value="${escapeHtml(name)}" ${name === chosen ? "selected" : ""}>${escapeHtml(label(name))}</option>`).join("");
-};
-// the choices of the Meshtastic apps, in seconds; 0 is the default of the firmware
-const POSITION_INTERVALS = [0, 60, 90, 300, 900, 3600, 7200, 10800, 14400, 18000, 21600, 43200, 64800, 86400, 129600, 172800, 259200];
-const intervalLabel = (secs) => {
-  if (!secs) return "Default";
-  const [size, unit] = secs % 3600 === 0 ? [3600, "hour"] : secs % 60 === 0 ? [60, "minute"] : [1, "second"];
-  return `${secs / size} ${unit}${secs === size ? "" : "s"}`;
-};
-// the mesh carries coordinates with seven decimals
-const coordinate = (degrees) => Number(Number(degrees).toFixed(7));
-
-// the settings of the connected node that administrators can change, by the name of their command; `fields` is the form,
-// `read` returns the changed values and a line about each for the confirmation, or an error
-const GATEWAY_SETTINGS = {
   lora: {
     label: "LoRa",
     icon: "mdi:radio-tower",
