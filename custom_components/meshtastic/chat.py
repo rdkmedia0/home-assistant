@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING, Any
 import probatio as vol
 from homeassistant.components import websocket_api
 from homeassistant.config_entries import SIGNAL_CONFIG_ENTRY_CHANGED, ConfigEntryState
-from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
@@ -105,8 +104,6 @@ SIGNAL_CHAT_UPDATE = f"{DOMAIN}_chat_update"
 
 DATA_CHAT: HassKey[dict[str, MeshtasticChat]] = HassKey(f"{DOMAIN}_chat")
 DATA_CHAT_FINGERPRINT_SECRET: HassKey[asyncio.Task[bytes]] = HassKey(f"{DOMAIN}_chat_fingerprint_secret")
-# removes the listener that saves the value when Home Assistant stops; present while the value is not saved
-DATA_CHAT_FINGERPRINT_UNSAVED: HassKey[CALLBACK_TYPE] = HassKey(f"{DOMAIN}_chat_fingerprint_unsaved")
 DATA_CHAT_WEBSOCKET_REGISTERED: HassKey[bool] = HassKey(f"{DOMAIN}_chat_websocket")
 
 CONVERSATION_CHANNEL = "channel"
@@ -184,31 +181,15 @@ class ChannelChangedError(vol.Invalid):
     """The slot of a channel conversation no longer holds the channel that a message was written for."""
 
 
-def _fingerprint_store(hass: HomeAssistant) -> Store[dict[str, str]]:
-    return Store(hass, CHAT_FINGERPRINT_STORAGE_VERSION, CHAT_FINGERPRINT_STORAGE_KEY, private=True)
-
-
 async def _async_load_fingerprint_secret(hass: HomeAssistant) -> bytes:
-    if data := await _fingerprint_store(hass).async_load():
+    store: Store[dict[str, str]] = Store(
+        hass, CHAT_FINGERPRINT_STORAGE_VERSION, CHAT_FINGERPRINT_STORAGE_KEY, private=True
+    )
+    if data := await store.async_load():
         return bytes.fromhex(data["secret"])
     secret = secrets.token_bytes(32)
-    await _async_save_fingerprint_secret(hass, secret)
+    await store.async_save({"secret": secret.hex()})
     return secret
-
-
-async def _async_save_fingerprint_secret(hass: HomeAssistant, secret: bytes) -> None:
-    """Save the private value; after a failure again at the next setup of a gateway and when Home Assistant stops."""
-    await _fingerprint_store(hass).async_save({"secret": secret.hex()})
-    # Store.async_save only logs a failed write, so look whether the value is there
-    is_saved = await _fingerprint_store(hass).async_load() is not None
-    if is_saved and (unsubscribe := hass.data.pop(DATA_CHAT_FINGERPRINT_UNSAVED, None)) is not None:
-        unsubscribe()
-    elif not is_saved and DATA_CHAT_FINGERPRINT_UNSAVED not in hass.data:
-
-        async def save(_event: Event) -> None:
-            await _fingerprint_store(hass).async_save({"secret": secret.hex()})
-
-        hass.data[DATA_CHAT_FINGERPRINT_UNSAVED] = hass.bus.async_listen(EVENT_HOMEASSISTANT_FINAL_WRITE, save)
 
 
 async def _async_fingerprint_secret(hass: HomeAssistant) -> bytes:
@@ -216,8 +197,6 @@ async def _async_fingerprint_secret(hass: HomeAssistant) -> bytes:
     if (task := hass.data.get(DATA_CHAT_FINGERPRINT_SECRET)) is None:
         task = hass.async_create_task(_async_load_fingerprint_secret(hass), "meshtastic chat fingerprint secret")
         hass.data[DATA_CHAT_FINGERPRINT_SECRET] = task
-    elif task.done() and DATA_CHAT_FINGERPRINT_UNSAVED in hass.data:
-        await _async_save_fingerprint_secret(hass, task.result())
     try:
         return await asyncio.shield(task)
     except Exception:

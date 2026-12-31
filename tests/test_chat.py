@@ -13,12 +13,10 @@ from unittest.mock import AsyncMock, MagicMock
 
 import probatio as vol
 import pytest
-from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.storage import Store
-from homeassistant.util.file import WriteError
 from pytest_homeassistant.common import MockConfigEntry, async_capture_events
 
 from custom_components.meshtastic.aiomeshtastic.connection import ClientApiConnection
@@ -40,7 +38,6 @@ from custom_components.meshtastic.api import (
 from custom_components.meshtastic.chat import (
     DATA_CHAT,
     DATA_CHAT_FINGERPRINT_SECRET,
-    DATA_CHAT_FINGERPRINT_UNSAVED,
     SIGNAL_CHAT_UPDATE,
     MeshtasticChat,
     MessageStatus,
@@ -1361,51 +1358,6 @@ async def test_gateways_set_up_together_share_the_private_value(
     assert {chat._fingerprint_secret for chat in chats} == {stored}
     for entry in entries:
         await async_unload_chat(hass, entry)
-
-
-@pytest.mark.parametrize("recovery", ["reload", "stop"])
-async def test_a_failed_first_write_does_not_change_fingerprints_after_a_restart(
-    hass: HomeAssistant,
-    hass_storage: dict[str, Any],
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    recovery: str,
-) -> None:
-    entry = _make_entry(hass, FakeClient())
-
-    async def fingerprints() -> list[str]:
-        chat = await async_setup_chat(hass, entry)
-        return [channel["fingerprint"] for channel in (await chat.async_targets())["channels"]]
-
-    write = Store._async_write_data
-
-    async def fail(store: Store[Any], data: dict[str, Any]) -> None:
-        if store.key == CHAT_FINGERPRINT_STORAGE_KEY:
-            msg = "disk full"
-            raise WriteError(msg)
-        await write(store, data)
-
-    with monkeypatch.context() as patched:
-        patched.setattr(Store, "_async_write_data", fail)
-        first = await fingerprints()
-        await async_unload_chat(hass, entry)
-        assert await fingerprints() == first  # a reload while it still fails
-        await async_unload_chat(hass, entry)
-    assert CHAT_FINGERPRINT_STORAGE_KEY not in hass_storage
-
-    if recovery == "reload":
-        assert await fingerprints() == first
-        await async_unload_chat(hass, entry)
-        assert DATA_CHAT_FINGERPRINT_UNSAVED not in hass.data
-    else:
-        hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
-        await hass.async_block_till_done()
-    secret = hass_storage[CHAT_FINGERPRINT_STORAGE_KEY]["data"]["secret"]
-    assert secret not in caplog.text
-
-    del hass.data[DATA_CHAT_FINGERPRINT_SECRET]  # as after a restart
-    assert await fingerprints() == first
-    await async_unload_chat(hass, entry)
 
 
 async def test_the_private_value_is_loaded_again_after_an_error(
