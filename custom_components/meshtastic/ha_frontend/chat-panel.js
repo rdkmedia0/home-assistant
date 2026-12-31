@@ -480,6 +480,75 @@ const GATEWAY_SETTINGS = {
       };
     },
   },
+const loraRegionOptions = ({ region, lora_choices: { regions } }) => {
+  const current = regions.some(({ value }) => value === region)
+    ? ""
+    : `<option value="${escapeHtml(region ?? "")}" selected>${isSet(region) && region !== "UNSET" ? escapeHtml(region) : "Not set"}</option>`;
+  const options = regions.map(
+    ({ value, label }) => `<option value="${value}" ${value === region ? "selected" : ""}>${escapeHtml(label || value)}</option>`
+  );
+  return current + options.join("");
+};
+
+// `selected` is empty while the node uses a bandwidth and spreading factor of its own instead of a preset
+const loraPresetOptions = ({ region: current, modem_preset: used, lora_choices: { regions, presets } }, region, selected) => {
+  const choice = regions.find(({ value }) => value === region);
+  const allowed = [...(choice ? choice.presets : presets.map(({ value }) => value))];
+  if (region === current && selected === used && !allowed.includes(used)) allowed.unshift(used);
+  const chosen = !selected || allowed.includes(selected) ? selected : choice?.default_preset;
+  const label = (name) => presets.find(({ value }) => value === name)?.label || prettyEnum(name);
+  const custom = selected ? "" : `<option value="" selected>Custom, set in the app</option>`;
+  return custom + allowed.map((name) => `<option value="${escapeHtml(name)}" ${name === chosen ? "selected" : ""}>${escapeHtml(label(name))}</option>`).join("");
+};
+
+// the settings of the connected node that administrators can change, by the name of their command; `fields` is the form,
+// `read` returns the changed values and a line about each for the confirmation, or an error
+const GATEWAY_SETTINGS = {
+  lora: {
+    label: "LoRa",
+    icon: "mdi:radio-tower",
+    hint: "The node may restart to apply a region or modem preset.",
+    fields: ({ gateway_info: g }) => `
+      <label>Region
+        <select name="region">${loraRegionOptions(g)}</select>
+      </label>
+      <label>Modem preset
+        <select name="modem_preset">${loraPresetOptions(g, g.region, g.use_preset ? g.modem_preset : "")}</select>
+      </label>
+      <label>Hop limit
+        <select name="hop_limit">${[0, 1, 2, 3, 4, 5, 6, 7]
+          .map((hops) => `<option value="${hops}" ${hops === g.hop_limit ? "selected" : ""}>${hops}</option>`)
+          .join("")}</select>
+      </label>`,
+    read: (field, { gateway_info: g }) => {
+      const values = {};
+      const lines = [];
+      const text = (name) => field(name).selectedOptions[0]?.textContent;
+      const region = field("region").value;
+      const preset = field("modem_preset").value;
+      const hops = Number(field("hop_limit").value);
+      if (region !== g.region) {
+        values.region = region;
+        lines.push(`region: ${text("region")}`);
+      }
+      if (preset && (preset !== g.modem_preset || !g.use_preset)) {
+        values.modem_preset = preset;
+        lines.push(`modem preset: ${text("modem_preset")}`);
+      }
+      const isRadioChanged = lines.length > 0;
+      if (hops !== g.hop_limit) {
+        values.hop_limit = hops;
+        lines.push(`hop limit: ${g.hop_limit} → ${hops}`);
+      }
+      return {
+        values,
+        lines,
+        warning: isRadioChanged
+          ? "The region must be the one you are in. The node only hears nodes with the same region and modem preset, and a frequency slot set in the app goes back to automatic."
+          : "",
+      };
+    },
+  },
 };
 
 // "HELTEC_V3" -> "Heltec V3", "T_ECHO" -> "T Echo", "RAK4631" stays
@@ -2556,6 +2625,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._detailsEl.addEventListener("change", (ev) => {
       if (ev.target.matches("select.telemetry-type")) this._telemetryType = ev.target.value;
       if (ev.target.matches("select[name=role]")) this._showRoleHint(ev.target.form);
+      if (ev.target.matches("select[name=region]")) this._limitPresets(ev.target.form);
       if (ev.target.matches("select[name=key]")) {
         const custom = this._formField(ev.target.form, "custom_key");
         custom.hidden = ev.target.value !== "custom";
@@ -3165,6 +3235,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (settingsForm && settingsDraft && previousSettings.dataset.settings === settingsForm.dataset.settings) {
       this._restoreChannelFormDraft(settingsForm, settingsDraft);
       this._showRoleHint(settingsForm);
+      this._limitPresets(settingsForm, settingsDraft.fields.modem_preset);
     }
     const slot = form && details.kind === "new-channel" ? this._formField(form, "index") : null;
     if (slot && slot.value) {
@@ -3218,6 +3289,12 @@ class MeshtasticChatPanel extends HTMLElement {
   _showRoleHint(form) {
     const role = this._formField(form, "role")?.value;
     form.querySelectorAll("[data-role]").forEach((hint) => (hint.hidden = hint.dataset.role !== role));
+  // the modem presets the chosen region allows; one it does not allow gives way to the region's default
+  _limitPresets(form, preset = this._formField(form, "modem_preset")?.value) {
+    const info = this._details?.data?.gateway_info;
+    const region = this._formField(form, "region")?.value;
+    if (!info || !isSet(region)) return;
+    this._formField(form, "modem_preset").innerHTML = loraPresetOptions(info, region, preset);
   }
 
   _editSettings(name) {
